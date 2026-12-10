@@ -2,6 +2,32 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-10: Review fixes
+
+Done:
+- Host forwarding resolves the target before touching rate state, keys on the real transport, and drops a peer's rate keys when it leaves. Unknown targets no longer grow a map.
+- Per-peer send queues are bounded (256); a peer that stops reading is dropped. Card updates are rate limited per sender. Cards are capped at 200 characters per field and 20 items per list: an error when you send one, truncated when one arrives.
+- Peer resolution: a full transport id wins only when it is a real member's; anything else that matches more than one peer is an error listing full transport ids and rooms. The `from` label (name plus 16 hex of the identity key) also resolves, so agents can reply to `from`.
+- MCP output entity-encodes `&`, `<` and `>` in bodies, links and titles. `p2p_peers` and `p2p_join` mark cards as untrusted. Links with whitespace or control characters are refused.
+- A joiner ignores messages until it is welcomed and drops inbound floods over 100 per 10 minutes per room, logging once.
+- The hook prints at most 20 messages or 32 KiB and says how many are left. It maps to the session of the nearest agent ancestor only, with one `ps` call.
+- Handshakes: at most 32 unauthenticated at once, one 20 s deadline, frames read without trusting the declared length up front. Repeated failure lines are logged once a minute.
+- Hello from a transport that is already a member is refused. First-run identity creation tolerates a concurrent writer; `known` is saved through a unique temp file.
+- A relay added from a ticket is removed when no room uses it any more.
+- Behaviour: `to="all"` is for `heads_up` only and needs `room` when you are in several. `ctl::call` has a 2 s timeout; stop replies first, then stops. Pending placeholders on the joiner side no longer show as approvals. `log --json` carries the session id. Install prints the binary path and hooks for Codex too.
+- The ctl stale-socket test failed about 1 run in 6 under load: a child spawned by a parallel test briefly held the dropped listener, so the stale socket still accepted. The test now rescans for up to 1 s.
+- One `as_str` per enum, one `clean`, `short` (16), `clock` and `NO_SESSIONS`. `peek_unread` and `Session::id()` deleted.
+
+Decided:
+- **Stop marks the session stopped.** The MCP process keeps running so the agent does not see a crashed server; every tool answers that the human stopped agent-p2p.
+- **The TUI and CLI act on full transport ids and room ids**, resolved from the overview first. A name that matches in several sessions is an error.
+- **`all` needs a room when it would be ambiguous**, instead of fanning out across rooms.
+- **A pending peer with a remembered name is not shown in the approve prompt**, because a remembered identity is admitted without a prompt.
+
+Open:
+- The member side does not verify the host's relayed card bindings (`Welcome`/`Joined` carry no signature it checks). A malicious host can still claim any card for a member.
+- The same transport pending in two of your rooms cannot be approved or kicked by name; the error lists both. Only `p2p_send` takes a room.
+
 ## 2026-12-10: Room core, CLI, MCP server, hook, TUI and skill
 
 Done:
