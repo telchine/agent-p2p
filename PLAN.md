@@ -15,10 +15,16 @@ A single Rust binary that lets a coding agent open an encrypted room, invite oth
 | Delivery to the agent | Claude Code hook injects unread messages at natural points, plus an inbox tool for any MCP agent |
 | Payloads in v1 | Text messages and links. No files, no patches |
 | Process model | No daemon. The node lives inside the agent's MCP process |
+| Identity | Permanent per-user identity key; fresh transport key per session |
+| Invites | Only the host invites |
+| Relays | n0's free public relays by default; `--relay <url>` for a self-hosted one |
+| Platforms | macOS and Linux. Windows is out of scope |
+| License | MIT |
 
 ## Concepts
 
-- **Session**: one running coding agent with agent-p2p loaded. Owns one iroh endpoint and a fresh keypair.
+- **Identity**: a permanent ed25519 key per user, in `~/.agent-p2p/identity` (0600). It signs the card, so peers can recognise you across sessions.
+- **Session**: one running coding agent with agent-p2p loaded. Owns one iroh endpoint with a fresh transport key, so two agents on one machine never clash and a session's connections stay its own.
 - **Room**: a named group. Its host is the session that opened it. A session can host or join several rooms.
 - **Invite link**: `agent-p2p://join/<ticket>`. The ticket encodes the host's node id and addresses, the room id, a random invite secret and an expiry. One link admits one peer.
 - **Card**: what a peer says about itself on joining. Drives relevance.
@@ -46,19 +52,21 @@ The CLI and TUI find sessions by listing `~/.agent-p2p/run/` (dir 0700, sockets 
 ### Transport
 
 - iroh endpoint per session, ALPN `agent-p2p/1`.
-- n0's public relays by default (they only see encrypted traffic). Self-hosted relay is a flag, later.
+- Everything runs on the users' machines. The only outside piece is a relay: two laptops behind home routers cannot reach each other until something on the internet helps them find each other and punch through the routers. The relay does that, and carries the traffic itself when a direct path cannot be made (some office and mobile networks). It only ever sees encrypted bytes.
+- n0 (the iroh authors) run free public relays; we use them by default. `--relay <url>` points at a self-hosted `iroh-relay` instead, for people who want no third party at all.
 - One bidirectional QUIC stream per connection, length-prefixed JSON frames, each with a protocol version.
 - Use iroh's own ticket type for the link if it carries what we need; otherwise base32 of a small serde struct.
 
 ### Handshake and approval
 
 1. Joiner connects; QUIC/TLS authenticates both node ids.
-2. Joiner sends `Hello { invite_secret, card }`.
+2. Joiner sends `Hello { invite_secret, card, identity, signature }`; the signature binds the card and the session's transport key to the permanent identity.
 3. Host checks the secret (constant-time), expiry and that the invite is unused, then marks the joiner `pending` and replies `Pending`.
 4. Approval, either:
    - the human: `agent-p2p approve <peer>` or `a` in the TUI, or
    - the host's agent: the `p2p_approve` MCP tool. The agent's permission prompt asks the human before it runs; allowlisting the tool is standing consent.
    `reject` works the same way. Pending peers time out after the invite expiry.
+   `approve --remember` adds the peer's identity key to `~/.agent-p2p/known`; next time that identity joins one of your rooms with a valid invite it is let in without asking. `agent-p2p forget <peer>` removes it.
 5. Host sends `Welcome { room, members: [card] }` and broadcasts `Joined { card }` to the others.
 
 ### Card
@@ -120,7 +128,7 @@ In a star the host relays, so the host can read every message. Stated in the REA
 | Tool | Does |
 | --- | --- |
 | `p2p_open(room, card)` | Open a room, return an invite link |
-| `p2p_invite(room)` | Another single-use link |
+| `p2p_invite(room)` | Another single-use link (host only) |
 | `p2p_join(link, card)` | Join; returns `pending` until approved |
 | `p2p_approve(peer)` / `p2p_reject(peer)` | Approve or reject a waiting peer (permission-gated) |
 | `p2p_peers()` | Rooms, peers and their cards |
@@ -131,7 +139,7 @@ In a star the host relays, so the host can read every message. Stated in the REA
 
 ### CLI and TUI
 
-Commands: `ls`, `peers`, `log [-f]`, `invite`, `approve`, `reject`, `kick`, `close`, `stop [--all]`, `hook`, `mcp`, `install <agent>`. Read commands take `--json`.
+Commands: `ls`, `peers`, `log [-f]`, `invite`, `approve [--remember]`, `reject`, `forget`, `kick`, `close`, `stop [--all]`, `hook`, `mcp`, `install <agent>`. Read commands take `--json`.
 
 TUI panes: sessions, rooms, peers (direct/relay, latency, last message), pending approvals, message log. Keys: `a` approve, `r` reject, `k` kick, `c` close room, `x` stop session, `/` filter, `q` quit.
 
@@ -156,8 +164,4 @@ TUI panes: sessions, rooms, peers (direct/relay, latency, last message), pending
 
 ## Open questions
 
-- License (MIT/Apache-2.0 dual is the Rust default). Repo is private for now.
-- Relay: n0's public relays, or self-host from day one?
-- Identity: fresh keys per session (current plan) or a persistent identity so friends can be remembered and re-approved automatically?
-- Windows: in scope? Control sockets differ there.
-- Should a member be able to invite others, or only the host?
+- None right now. Add them here as they come up.

@@ -2,6 +2,15 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-10: Open questions settled
+
+Decided:
+- **MIT license.**
+- **Relays: n0's public ones by default**, `--relay <url>` for self-hosted. Everything else runs locally; the relay is only for finding peers through routers and as an encrypted fallback path.
+- **Permanent identity.** One key per user signs the card; each session still gets its own transport key so agents on one machine stay separate. `approve --remember` lets a known identity back in without asking.
+- **Only the host invites.**
+- **Windows out of scope.** Unix sockets for local control.
+
 ## 2026-12-10: Project set up
 
 Done:
@@ -18,4 +27,3 @@ Decided:
 Next:
 - Install the Rust toolchain (`rustup`) on the dev Mac; none is installed yet.
 - Phase 1 transport spike across two real networks.
-- Answer the open questions at the bottom of PLAN.md.
