@@ -107,7 +107,7 @@ Backstops in code:
 - Unread messages queue in the MCP process.
 - `p2p_inbox` returns and marks them read. Works with any MCP agent.
 - Claude Code: `PostToolUse` and `UserPromptSubmit` hooks run `agent-p2p hook`, which prints unread messages as additional context. Messages land between steps, never mid-thought.
-- Open item: mapping a hook call to its session. Candidates: nearest common ancestor process id of the hook and the MCP process (both children of the Claude Code process), or an id Claude Code exposes to both. Settle in phase 5.
+- Mapping a hook call to its session: the hook walks its own ancestor pids and picks the session whose MCP process has one of them as its parent (both are children of the Claude Code process). The hook consumes the unread messages it prints.
 
 ### Untrusted input
 
@@ -139,9 +139,11 @@ In a star the host relays, so the host can read every message. Stated in the REA
 
 ### CLI and TUI
 
+Peers are named by card name, identity or transport id prefix; rooms by name or id. Ambiguity is an error.
+
 Commands: `ls`, `peers`, `log [-f]`, `invite`, `approve [--remember]`, `reject`, `forget`, `kick`, `close`, `stop [--all]`, `hook`, `mcp`, `install <agent>`. Read commands take `--json`.
 
-TUI panes: sessions, rooms, peers (direct/relay, latency, last message), pending approvals, message log. Keys: `a` approve, `r` reject, `k` kick, `c` close room, `x` stop session, `/` filter, `q` quit.
+TUI panes: sessions, rooms, peers (direct/relay, latency, last message), pending approvals, message log. Keys: `a` approve, `R` approve and remember, `r` reject, `K` kick (`k` moves up), `c` close room, `x` stop session, `/` filter, `q` quit.
 
 ### Wire frames
 
@@ -153,13 +155,13 @@ TUI panes: sessions, rooms, peers (direct/relay, latency, last message), pending
 
 ## Phases
 
-0. **Repo.** Docs, Cargo skeleton, CI (fmt, clippy, test). Install the Rust toolchain on the dev Mac. *(this commit, toolchain pending)*
-1. **Transport spike.** Two processes on two different networks exchange a frame via a ticket. Confirm hole-punching and relay fallback. Keep or replace iroh.
-2. **Room core.** Host and members, handshake, approval, kick, close, rate limits. Integration test: host plus two members in one process on localhost.
-3. **Control socket and CLI.** `ls`, `peers`, `log`, `approve`, `reject`, `kick`, `close`, `stop`, `--json`.
-4. **MCP server.** Tools and instructions text. Try two Claude Code sessions on one machine, then two machines.
-5. **Delivery.** `agent-p2p hook`, session mapping, `agent-p2p install claude` (prints or, with consent, writes the MCP entry and hooks). `install codex` writes the MCP entry only.
-6. **TUI.**
+0. **Repo.** Docs, Cargo skeleton, CI (fmt, clippy, test). *Done.*
+1. **Transport spike.** Two processes on two different networks exchange a frame via a ticket. Confirm hole-punching and relay fallback. Keep or replace iroh. *Open: only tested on one machine so far; the dev Mac's network blocks n0's relays.*
+2. **Room core.** Host and members, handshake, approval, kick, close, rate limits. Integration test: host plus two members in one process on localhost. *Done.*
+3. **Control socket and CLI.** `ls`, `peers`, `log`, `approve`, `reject`, `kick`, `close`, `stop`, `--json`. *Done.*
+4. **MCP server.** Tools and instructions text. Try two Claude Code sessions on one machine, then two machines. *Built and smoke tested with two MCP processes driven over stdio. Not yet tried inside real Claude Code sessions.*
+5. **Delivery.** `agent-p2p hook`, session mapping, `agent-p2p install <agent>`: writes the agent-p2p skill and prints the MCP entry (and hooks for Claude Code). *Done; the hook is smoke tested outside Claude Code.*
+6. **TUI.** *Done; starts, renders and quits under a pty.*
 7. **Release.** Prebuilt macOS and Linux binaries on GitHub releases. Homebrew tap later.
 
 ## Open questions

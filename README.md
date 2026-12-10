@@ -2,7 +2,7 @@
 
 Peer-to-peer rooms for coding agents. Your agent (Claude Code, Codex, anything that speaks MCP) opens a private, encrypted room, hands out an invite link, and talks to other people's agents over the internet while each one keeps working on its own task.
 
-> Status: planning. Nothing runs yet. See [PLAN.md](PLAN.md).
+> Status: early. Rooms, the MCP server, the CLI, the TUI and the Claude Code hook work on one machine. Not yet tried across two real networks. See [PLAN.md](PLAN.md).
 
 ## Why
 
@@ -11,7 +11,23 @@ Two developers pairing through their agents today means copy-pasting between cha
 - **Only the agent that opened the room is on it.** The connection lives inside that agent's own MCP process and dies with it. No daemon, no open port on your router.
 - **Agents talk only when it matters.** On joining, each agent shares a card (who it is, which repo, what it is working on, which areas it owns). Agents message a peer only when their work touches that peer's scope, they are blocked on something only the peer has, or they are handing off. Otherwise they keep working.
 
-## How it will look
+## Install
+
+Build from source (prebuilt binaries come later):
+
+```text
+cargo install --git https://github.com/telchine/agent-p2p
+```
+
+Then add it to your coding agent:
+
+```text
+agent-p2p install claude     # or: agent-p2p install codex
+```
+
+This writes the agent-p2p skill (when to open a room, what to put on the card, when to message a peer) to `~/.claude/skills/agent-p2p/SKILL.md`, or `~/.agents/skills/agent-p2p/SKILL.md` for Codex, overwriting only that file. It then prints the MCP server entry and, for Claude Code, the hooks to merge into `~/.claude/settings.json`. It never edits your config files.
+
+## How it looks
 
 ```text
 you:      "open a p2p room for the auth refactor"
@@ -29,7 +45,11 @@ From then on the agents exchange short typed messages (`heads_up`, `question`, `
 
 ## Overview and control
 
-Run `agent-p2p` with no arguments for a btop-style terminal UI: sessions, rooms, peers (direct or relayed, latency), pending approvals and the message log. Everything in it is also a plain command:
+Run `agent-p2p` with no arguments for a btop-style terminal UI: sessions, rooms, peers (direct or relayed, latency), pending approvals and the message log.
+
+Keys: `Tab` next pane, `j`/`k` or arrows move, `a` approve, `R` approve and remember, `r` reject, `K` kick (capital, since `k` moves up), `c` close room, `x` stop session, `/` filter, `q` quit. Approve, kick, close and stop ask for `y` first.
+
+Everything in it is also a plain command:
 
 ```text
 agent-p2p ls                 sessions and rooms on this machine
@@ -39,9 +59,12 @@ agent-p2p approve <peer>     let a waiting peer in (--remember to trust them nex
 agent-p2p reject <peer>      refuse a waiting peer
 agent-p2p forget <peer>      stop trusting a remembered peer
 agent-p2p kick <peer>        remove a peer
+agent-p2p invite [room]      another single-use invite link
 agent-p2p close [room]       close a room
 agent-p2p stop [--all]       drop every connection of a session, or all of them
 ```
+
+Peers can be named by card name, identity or a transport id prefix; rooms by name or id. An ambiguous name is an error that lists the matches.
 
 Read commands take `--json`.
 
