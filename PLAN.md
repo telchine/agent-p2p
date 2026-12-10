@@ -149,7 +149,7 @@ TUI panes: sessions, rooms, peers (direct/relay, latency, last message), pending
 
 ### Crates
 
-`iroh`, `tokio`, `rmcp` (MCP server), `ratatui` + `crossterm`, `clap`, `serde` + `serde_json`, `anyhow`. Nothing else without a reason in the journal.
+`iroh`, `tokio`, `rmcp` (MCP server), `ratatui` + `crossterm`, `clap`, `serde` + `serde_json`, `anyhow`, `data-encoding` (hex keys, base64url links). Nothing else without a reason in the journal.
 
 ## Phases
 

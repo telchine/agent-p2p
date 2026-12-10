@@ -2,6 +2,23 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-10: Foundation types and API surfaces
+
+Done:
+- Crates pinned: iroh 1.6, tokio 1.54, rmcp 3.13, ratatui 0.30, crossterm 0.29, clap 4.6, serde 1, serde_json 1, anyhow 1.
+- `proto`: card, message, frames, length-prefixed JSON codec, invite tickets. `identity`: permanent key, card binding signatures, known peers. Both tested, including frames over real iroh endpoints on localhost.
+- `session`, `ctl`, `cli`, `mcp`, `hook`, `install`, `tui`: public signatures with `todo!()` bodies for the parallel workers.
+- Split into a library and a thin binary so unused-yet public items do not trip `-D warnings`.
+
+Decided:
+- **data-encoding added.** Hex for keys and signatures, base64url for invite links. Already in the tree through iroh-base, so it costs nothing.
+- **Own ticket type**, JSON then base64url. iroh 1.6 has no ticket type in the crate we use, and ours must also carry the room, secret, expiry and relay token.
+- **The relay token rides in the ticket** so joiners can use the host's relay.
+- **Random values** come from `iroh::SecretKey::generate()` bytes, so no `rand` dependency.
+
+Next:
+- Room core, control socket and CLI, MCP server, TUI in parallel.
+
 ## 2026-12-10: Open questions settled
 
 Decided:
