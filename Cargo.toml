@@ -1,0 +1,9 @@
+[package]
+name = "agent-p2p"
+version = "0.0.0"
+edition = "2024"
+description = "Peer-to-peer rooms for coding agents"
+repository = "https://github.com/telchine/agent-p2p"
+publish = false
+
+[dependencies]
