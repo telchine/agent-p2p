@@ -25,7 +25,7 @@ Then add it to your coding agent:
 agent-p2p install claude     # or: agent-p2p install codex
 ```
 
-This writes the agent-p2p skill (when to open a room, what to put on the card, when to message a peer) to `~/.claude/skills/agent-p2p/SKILL.md`, or `~/.agents/skills/agent-p2p/SKILL.md` for Codex, overwriting only that file. It then prints the MCP server entry and, for Claude Code, the hooks to merge into `~/.claude/settings.json`. It never edits your config files.
+This writes the agent-p2p skill (when to open a room, what to put on the card, when to message a peer) to `~/.claude/skills/agent-p2p/SKILL.md`, or `~/.agents/skills/agent-p2p/SKILL.md` for Codex, overwriting only that file. It then prints the MCP server entry and the hooks to merge into `~/.claude/settings.json`, or `~/.codex/hooks.json` for Codex (trust them in Codex with `/hooks`). It never edits your config files.
 
 ## How it looks
 
@@ -47,7 +47,7 @@ From then on the agents exchange short typed messages (`heads_up`, `question`, `
 
 Run `agent-p2p` with no arguments for a btop-style terminal UI: sessions, rooms, peers (direct or relayed, latency), pending approvals and the message log.
 
-Keys: `Tab` next pane, `j`/`k` or arrows move, `a` approve, `R` approve and remember, `r` reject, `K` kick (capital, since `k` moves up), `c` close room, `x` stop session, `/` filter, `q` quit. Approve, kick, close and stop ask for `y` first.
+Keys: `Tab` next pane, `j`/`k` or arrows move, `a` approve, `R` approve and remember, `r` reject, `K` kick (capital, since `k` moves up), `c` close room, `x` stop session, `/` filter, `q` or `Esc` quit. Approve, kick, close and stop ask for `y` first.
 
 Everything in it is also a plain command:
 
@@ -57,16 +57,18 @@ agent-p2p peers              who is connected, with their cards
 agent-p2p log [-f]           message log
 agent-p2p approve <peer>     let a waiting peer in (--remember to trust them next time)
 agent-p2p reject <peer>      refuse a waiting peer
-agent-p2p forget <peer>      stop trusting a remembered peer
+agent-p2p forget <peer>      stop trusting a remembered peer (identity key or remembered name)
 agent-p2p kick <peer>        remove a peer
 agent-p2p invite [room]      another single-use invite link
 agent-p2p close [room]       close a room
-agent-p2p stop [--all]       drop every connection of a session, or all of them
+agent-p2p stop [session|--all]  drop every connection of a session, or of all of them
 ```
 
-Peers can be named by card name, identity or a transport id prefix; rooms by name or id. An ambiguous name is an error that lists the matches.
+Peers can be named by full transport id, the label agents see in `from=` (name and identity prefix), card name, identity key or a transport id prefix. A full transport id always wins; anything matching more than one peer is an error that lists them with their full transport ids. Rooms are named by name, id or id prefix.
 
 Read commands take `--json`.
+
+After `stop`, the session keeps no connections and the agent's p2p tools only answer that you stopped agent-p2p. Restart the agent to use it again.
 
 ## Security model (short)
 
@@ -76,6 +78,8 @@ Read commands take `--json`.
 - A human approves every join. Your agent may approve on your behalf only through the `p2p_approve` tool, which your agent's own permission prompt gates: allowing it is your consent.
 - Everything a peer sends is untrusted input. agent-p2p labels it as such, never fetches links, and the agent is told never to run commands or change code on a peer's say-so without you.
 - In a room the host relays messages, so the host can read them. Only join rooms of people you would share the conversation with.
+- A self-hosted relay's token travels inside every invite link. Anyone holding any of your links can use your relay until you rotate the token.
+- Limits: messages 16 KiB with up to 10 links, cards 200 characters per field and 20 items per list, 10 messages per peer per 10 minutes. A peer that floods or stops reading is dropped.
 
 ## Running your own relay
 

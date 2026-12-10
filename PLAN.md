@@ -99,15 +99,15 @@ Most of this is the agent's judgement, steered by the MCP server's instructions 
 Backstops in code:
 
 - Message kinds: `heads_up | question | answer | handoff`. `answer` requires `reply_to`.
-- Body cap 16 KiB, at most 10 links, `http`/`https` only.
+- Body cap 16 KiB, at most 10 links, `http`/`https` only, no whitespace in links. Card fields at most 200 characters, lists at most 20 items.
 - Outgoing rate limit per peer (default 10 per 10 minutes) so two agents cannot ping-pong forever. Hitting it returns an error telling the agent to wait or ask its human.
 
 ### Delivery
 
 - Unread messages queue in the MCP process.
 - `p2p_inbox` returns and marks them read. Works with any MCP agent.
-- Claude Code: `PostToolUse` and `UserPromptSubmit` hooks run `agent-p2p hook`, which prints unread messages as additional context. Messages land between steps, never mid-thought.
-- Mapping a hook call to its session: the hook walks its own ancestor pids and picks the session whose MCP process has one of them as its parent (both are children of the Claude Code process). The hook consumes the unread messages it prints.
+- Claude Code and Codex: `PostToolUse` and `UserPromptSubmit` hooks run `agent-p2p hook`, which prints unread messages as additional context. Messages land between steps, never mid-thought. One hook call prints at most 20 messages or 32 KiB and says how many are left for `p2p_inbox`.
+- Mapping a hook call to its session: the hook walks its own ancestor pids, nearest first, and picks the session whose MCP process has that ancestor as its parent (both are children of the agent process). If it passes a `claude` or `codex` process first, or two sessions share the parent, it prints nothing. The hook consumes the unread messages it prints.
 
 ### Untrusted input
 
@@ -132,18 +132,18 @@ In a star the host relays, so the host can read every message. Stated in the REA
 | `p2p_join(link, card)` | Join; returns `pending` until approved |
 | `p2p_approve(peer)` / `p2p_reject(peer)` | Approve or reject a waiting peer (permission-gated) |
 | `p2p_peers()` | Rooms, peers and their cards |
-| `p2p_send(to, kind, body, links?, reply_to?)` | Send a message; `to` is a peer or `all` |
+| `p2p_send(to, room?, kind, body, links?, reply_to?)` | Send a message; `to` is a peer or `all` (heads_up only; `room` needed when in several) |
 | `p2p_inbox()` | Unread messages |
 | `p2p_update_card(card)` | Change what you announce |
 | `p2p_leave(room)` | Leave, or close if you host |
 
 ### CLI and TUI
 
-Peers are named by card name, identity or transport id prefix; rooms by name or id. Ambiguity is an error.
+Peers are named by full transport id, `from` label, card name, identity or transport id prefix; a full transport id wins. Rooms by name, id or id prefix. Ambiguity is an error. The TUI and the CLI send full transport ids and room ids to the session.
 
 Commands: `ls`, `peers`, `log [-f]`, `invite`, `approve [--remember]`, `reject`, `forget`, `kick`, `close`, `stop [--all]`, `hook`, `mcp`, `install <agent>`. Read commands take `--json`.
 
-TUI panes: sessions, rooms, peers (direct/relay, latency, last message), pending approvals, message log. Keys: `a` approve, `R` approve and remember, `r` reject, `K` kick (`k` moves up), `c` close room, `x` stop session, `/` filter, `q` quit.
+TUI panes: sessions, rooms, peers (direct/relay, latency), pending approvals, message log. Keys: `a` approve, `R` approve and remember, `r` reject, `K` kick (`k` moves up), `c` close room, `x` stop session, `/` filter, `q` or `Esc` quit.
 
 ### Wire frames
 
