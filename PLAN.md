@@ -17,7 +17,7 @@ A single Rust binary that lets a coding agent open an encrypted room, invite oth
 | Process model | No daemon. The node lives inside the agent's MCP process |
 | Identity | Permanent per-user identity key; fresh transport key per session |
 | Invites | Only the host invites |
-| Relays | n0's free public relays by default; `--relay <url>` for a self-hosted one |
+| Relays | n0's free public relays by default; `--relay <url>` + `--relay-token` for a self-hosted one |
 | Platforms | macOS and Linux. Windows is out of scope |
 | License | MIT |
 
@@ -53,7 +53,7 @@ The CLI and TUI find sessions by listing `~/.agent-p2p/run/` (dir 0700, sockets 
 
 - iroh endpoint per session, ALPN `agent-p2p/1`.
 - Everything runs on the users' machines. The only outside piece is a relay: two laptops behind home routers cannot reach each other until something on the internet helps them find each other and punch through the routers. The relay does that, and carries the traffic itself when a direct path cannot be made (some office and mobile networks). It only ever sees encrypted bytes.
-- n0 (the iroh authors) run free public relays; we use them by default. `--relay <url>` points at a self-hosted `iroh-relay` instead, for people who want no third party at all.
+- n0 (the iroh authors) run free public relays (development and hobby use only); we use them by default. `--relay <url>` and `--relay-token <token>` (or `AGENT_P2P_RELAY`, `AGENT_P2P_RELAY_TOKEN`) point at a self-hosted `iroh-relay` locked with `access.shared_token`. Setup steps are in the README. The relay URL goes into invite tickets so joiners use the host's relay.
 - One bidirectional QUIC stream per connection, length-prefixed JSON frames, each with a protocol version.
 - Use iroh's own ticket type for the link if it carries what we need; otherwise base32 of a small serde struct.
 

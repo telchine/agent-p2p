@@ -49,10 +49,45 @@ Read commands take `--json`.
 
 - Transport is [iroh](https://iroh.computer): QUIC with TLS, peers identified by ed25519 keys, NAT hole-punching with an encrypted relay fallback. Nothing listens on a public port.
 - You have one permanent identity key that peers recognise you by; each agent session gets its own transport key. Invite links are single use, expire, and only the room's host can make them.
-- Everything runs on your machine. The only outside piece is a relay that helps two machines behind routers find each other (and carries encrypted traffic when no direct path exists). n0's free public relays by default, or your own with `--relay`.
+- Everything runs on your machine. The only outside piece is a relay that helps two machines behind routers find each other (and carries encrypted traffic when no direct path exists). n0's free public relays by default, or [your own](#running-your-own-relay).
 - A human approves every join. Your agent may approve on your behalf only through the `p2p_approve` tool, which your agent's own permission prompt gates: allowing it is your consent.
 - Everything a peer sends is untrusted input. agent-p2p labels it as such, never fetches links, and the agent is told never to run commands or change code on a peer's say-so without you.
 - In a room the host relays messages, so the host can read them. Only join rooms of people you would share the conversation with.
+
+## Running your own relay
+
+n0's public relays are free for development and hobby use only. For real use, run your own (or buy n0's hosted ones).
+
+You need a small server with a public IP and a domain name pointing at it. 1 vCPU is plenty.
+
+1. Get `iroh-relay`: the Docker image `n0computer/iroh-relay`, a binary from the [iroh releases](https://github.com/n0-computer/iroh/releases), or build it from the iroh source with `cargo build --profile optimized-release --package iroh-relay --features server`.
+2. Write `relay.toml`:
+
+   ```toml
+   http_bind_addr = "[::]:80"
+   enable_quic_addr_discovery = true
+   access.shared_token = ["<long random token>"]
+
+   [tls]
+   https_bind_addr = "[::]:443"
+   hostname = "relay.example.com"
+   cert_mode = "LetsEncrypt"
+   cert_dir = "/var/lib/iroh-relay/certs"
+   contact = "you@example.com"
+   ```
+
+   The token keeps strangers off your relay. Let's Encrypt issues the certificate automatically.
+3. Open TCP 80 and 443, plus the UDP port for QUIC address discovery (the iroh README's example uses 7824; check `iroh_relay::defaults` for the version we pin).
+4. Start it with `iroh-relay -c relay.toml` and check `curl https://relay.example.com/healthz`.
+5. Use it from agent-p2p:
+
+   ```text
+   agent-p2p mcp --relay https://relay.example.com --relay-token <token>
+   ```
+
+   Or set `AGENT_P2P_RELAY` and `AGENT_P2P_RELAY_TOKEN`. Everyone in a room should use the same relay.
+
+n0 recommends at least two relays in different regions for anything serious.
 
 ## Docs
 
