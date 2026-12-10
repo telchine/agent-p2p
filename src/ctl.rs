@@ -3,6 +3,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,7 @@ pub enum Request {
     Close { room: String },
     Stop,
     Invite { room: String },
-    Unread,
+    Unread { max: usize, max_bytes: usize },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +39,8 @@ pub enum Response {
     Link(String),
     Unread(Vec<Msg>),
 }
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn run_dir(home: &Path) -> PathBuf {
     home.join("run")
@@ -82,7 +85,7 @@ pub async fn serve(session: Arc<Session>) -> Result<()> {
     }
 }
 
-async fn handle(session: &Session, req: Request, stopped: &Notify) -> Response {
+async fn handle(session: &Arc<Session>, req: Request, stopped: &Arc<Notify>) -> Response {
     let done = |r: Result<()>| match r {
         Ok(()) => Response::Ok,
         Err(e) => Response::Error(format!("{e:#}")),
@@ -90,7 +93,7 @@ async fn handle(session: &Session, req: Request, stopped: &Notify) -> Response {
     match req {
         Request::Overview => Response::Overview(session.peers()),
         Request::Log { since } => Response::Log(session.log(since)),
-        Request::Unread => Response::Unread(session.inbox()),
+        Request::Unread { max, max_bytes } => Response::Unread(session.inbox(max, max_bytes)),
         Request::Invite { room } => match session.invite(&room).await {
             Ok(link) => Response::Link(link),
             Err(e) => Response::Error(format!("{e:#}")),
@@ -100,8 +103,11 @@ async fn handle(session: &Session, req: Request, stopped: &Notify) -> Response {
         Request::Kick { peer } => done(session.kick(&peer).await),
         Request::Close { room } => done(session.close(&room).await),
         Request::Stop => {
-            session.stop().await;
-            stopped.notify_one();
+            let (session, stopped) = (session.clone(), stopped.clone());
+            tokio::spawn(async move {
+                session.stop().await;
+                stopped.notify_one();
+            });
             Response::Ok
         }
     }
@@ -151,6 +157,12 @@ pub async fn list_sessions(home: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub async fn call(path: &Path, req: &Request) -> Result<Response> {
+    tokio::time::timeout(CALL_TIMEOUT, call_inner(path, req))
+        .await
+        .context("the session did not answer in time")?
+}
+
+async fn call_inner(path: &Path, req: &Request) -> Result<Response> {
     let stream = UnixStream::connect(path)
         .await
         .with_context(|| format!("connecting to {}", path.display()))?;
@@ -205,7 +217,16 @@ mod tests {
             }
         });
 
-        assert_eq!(list_sessions(&home).await.unwrap(), vec![live.clone()]);
+        let mut found = list_sessions(&home).await.unwrap();
+        // A child spawned by a parallel test can hold the dropped listener until it execs.
+        for _ in 0..50 {
+            if !stale.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            found = list_sessions(&home).await.unwrap();
+        }
+        assert_eq!(found, vec![live.clone()]);
         assert!(!stale.exists());
         let reply = call(&live, &Request::Invite { room: "r1".into() })
             .await

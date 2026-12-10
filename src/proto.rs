@@ -10,6 +10,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_BODY: usize = 16 * 1024;
 pub const MAX_LINKS: usize = 10;
+pub const MAX_CARD_FIELD: usize = 200;
+pub const MAX_CARD_ITEMS: usize = 20;
 pub const LINK_PREFIX: &str = "agent-p2p://join/";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -26,6 +28,56 @@ pub struct Card {
     pub offers: Vec<String>,
 }
 
+impl Card {
+    fn lists(&self) -> [&Vec<String>; 3] {
+        [&self.scope, &self.wants, &self.offers]
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let fields = [
+            &self.name,
+            &self.human,
+            &self.agent,
+            &self.repo,
+            &self.branch,
+            &self.working_on,
+        ];
+        let items = self.lists().into_iter().flatten();
+        for field in fields.into_iter().chain(items) {
+            ensure!(
+                field.chars().count() <= MAX_CARD_FIELD,
+                "card fields are limited to {MAX_CARD_FIELD} characters"
+            );
+        }
+        for list in self.lists() {
+            ensure!(
+                list.len() <= MAX_CARD_ITEMS,
+                "card lists are limited to {MAX_CARD_ITEMS} items"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn capped(mut self) -> Card {
+        let cap = |s: &mut String| *s = s.chars().take(MAX_CARD_FIELD).collect();
+        for s in [
+            &mut self.name,
+            &mut self.human,
+            &mut self.agent,
+            &mut self.repo,
+            &mut self.branch,
+            &mut self.working_on,
+        ] {
+            cap(s);
+        }
+        for list in [&mut self.scope, &mut self.wants, &mut self.offers] {
+            list.truncate(MAX_CARD_ITEMS);
+            list.iter_mut().for_each(cap);
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MsgKind {
@@ -33,6 +85,17 @@ pub enum MsgKind {
     Question,
     Answer,
     Handoff,
+}
+
+impl MsgKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MsgKind::HeadsUp => "heads_up",
+            MsgKind::Question => "question",
+            MsgKind::Answer => "answer",
+            MsgKind::Handoff => "handoff",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -115,8 +178,14 @@ pub fn validate_msg(msg: &Msg) -> Result<()> {
         let lower = link.url.to_ascii_lowercase();
         ensure!(
             lower.starts_with("https://") || lower.starts_with("http://"),
-            "only http and https links are allowed: {}",
-            link.url
+            "only http and https links are allowed"
+        );
+        ensure!(
+            !link
+                .url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control()),
+            "links may not contain spaces or control characters"
         );
     }
     if msg.kind == MsgKind::Answer {
@@ -146,8 +215,9 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>
     }
     let len = u32::from_be_bytes(len) as usize;
     ensure!(len <= MAX_FRAME, "peer sent a frame of {len} bytes");
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
+    let mut buf = Vec::new();
+    r.take(len as u64).read_to_end(&mut buf).await?;
+    ensure!(buf.len() == len, "peer closed mid-frame");
     let env: Envelope = serde_json::from_slice(&buf).context("bad frame")?;
     ensure!(
         env.v == PROTOCOL_VERSION,
@@ -276,11 +346,34 @@ mod tests {
         }];
         assert!(validate_msg(&m).is_ok());
 
+        for url in ["https://a.b/x y", "https://a.b/\nx", "https://a.b/\tx"] {
+            let mut m = msg();
+            m.links = vec![Link {
+                url: url.into(),
+                title: None,
+            }];
+            assert!(validate_msg(&m).is_err(), "{url:?}");
+        }
+
         let mut m = msg();
         m.kind = MsgKind::Answer;
         assert!(validate_msg(&m).is_err());
         m.reply_to = Some("m0".into());
         assert!(validate_msg(&m).is_ok());
+    }
+
+    #[test]
+    fn card_limits() {
+        let mut card = Card {
+            name: "n".repeat(MAX_CARD_FIELD + 1),
+            scope: vec!["s".into(); MAX_CARD_ITEMS + 1],
+            ..Card::default()
+        };
+        assert!(card.validate().is_err());
+        card = card.capped();
+        assert!(card.validate().is_ok());
+        assert_eq!(card.name.len(), MAX_CARD_FIELD);
+        assert_eq!(card.scope.len(), MAX_CARD_ITEMS);
     }
 
     #[tokio::test]
@@ -313,6 +406,10 @@ mod tests {
         let mut buf = ((MAX_FRAME + 1) as u32).to_be_bytes().to_vec();
         buf.extend(vec![b' '; MAX_FRAME + 1]);
         assert!(read_frame(&mut buf.as_slice()).await.is_err());
+
+        let mut short = 100u32.to_be_bytes().to_vec();
+        short.extend_from_slice(b"{}");
+        assert!(read_frame(&mut short.as_slice()).await.is_err());
 
         let body = br#"{"v":2,"type":"bye"}"#;
         let mut buf = (body.len() as u32).to_be_bytes().to_vec();

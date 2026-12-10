@@ -9,18 +9,15 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Paragraph, Row, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::cli::{NO_SESSIONS, clock};
 use crate::ctl::{self, Request, Response};
 use crate::identity;
-use crate::proto::MsgKind;
-use crate::session::{ConnType, LogEntry, Overview, PeerStatus, PeerView, Role, RoomView};
+use crate::session::{LogEntry, Overview, PeerStatus, PeerView, Role, RoomView, label, short};
 
 const TICK: Duration = Duration::from_secs(1);
-const CALL_TIMEOUT: Duration = Duration::from_millis(800);
 const STATUS_FOR: Duration = Duration::from_secs(4);
 const LOG_CAP: usize = 2000;
-const NO_SESSIONS: &str =
-    "No agent-p2p sessions. Load the MCP server in your coding agent (agent-p2p install claude).";
-const KEYS: &str = "Tab pane  j/k move  a approve  R approve+remember  r reject  K kick  c close room  x stop session  / filter  q quit";
+const KEYS: &str = "Tab pane  j/k move  a approve  R approve+remember  r reject  K kick  c close room  x stop session  / filter  q/Esc quit";
 
 pub async fn run() -> Result<()> {
     let mut app = App::new(identity::home()?);
@@ -122,27 +119,26 @@ impl App {
     }
 
     async fn refresh(&mut self) {
-        let paths = match tokio::time::timeout(CALL_TIMEOUT, ctl::list_sessions(&self.home)).await {
-            Ok(Ok(paths)) => paths,
-            Ok(Err(err)) => return self.flash(format!("listing sessions failed: {err:#}")),
-            Err(_) => return self.flash("listing sessions timed out".into()),
+        let paths = match ctl::list_sessions(&self.home).await {
+            Ok(paths) => paths,
+            Err(err) => return self.flash(format!("listing sessions failed: {err:#}")),
         };
         self.last_seq.retain(|path, _| paths.contains(path));
         let mut sessions = Vec::new();
         let mut added = false;
         for path in paths {
-            let Ok(Response::Overview(ov)) = call(&path, &Request::Overview).await else {
+            let Ok(Response::Overview(ov)) = ctl::call(&path, &Request::Overview).await else {
                 continue;
             };
             let since = self.last_seq.get(&path).copied();
-            if let Ok(Response::Log(entries)) = call(&path, &Request::Log { since }).await {
+            if let Ok(Response::Log(entries)) = ctl::call(&path, &Request::Log { since }).await {
                 for entry in entries {
                     if since.is_some_and(|seen| entry.seq <= seen) {
                         continue;
                     }
                     let seen = self.last_seq.entry(path.clone()).or_insert(entry.seq);
                     *seen = (*seen).max(entry.seq);
-                    self.log.push(log_line(&ov, &entry));
+                    self.log.push(log_line(&entry));
                     added = true;
                 }
             }
@@ -185,6 +181,7 @@ impl App {
     fn pending(&self) -> Vec<(&Live, &RoomView, &PeerView)> {
         self.rooms()
             .into_iter()
+            .filter(|(_, room)| room.role == Role::Host)
             .flat_map(|(live, room)| {
                 room.peers
                     .iter()
@@ -203,29 +200,40 @@ impl App {
         }
     }
 
-    fn pending_target(&self) -> Option<(PathBuf, String)> {
-        match self.focus {
+    fn pending_target(&self) -> Option<(PathBuf, String, String)> {
+        let (live, peer) = match self.focus {
             Pane::Pending => self
                 .pending()
                 .get(self.sel[3])
-                .map(|(live, _, peer)| (live.path.clone(), peer.peer.card.name.clone())),
+                .map(|(live, _, peer)| (*live, *peer))?,
             Pane::Peers => {
-                let (live, _) = self.selected_room()?;
+                let (live, room) = self.selected_room()?;
                 let peer = self.peers().get(self.sel[2]).copied()?;
-                (peer.status == PeerStatus::Pending)
-                    .then(|| (live.path.clone(), peer.peer.card.name.clone()))
+                if room.role != Role::Host || peer.status != PeerStatus::Pending {
+                    return None;
+                }
+                (live, peer)
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some((
+            live.path.clone(),
+            peer.peer.transport.clone(),
+            label(&peer.peer),
+        ))
     }
 
-    fn peer_target(&self) -> Option<(PathBuf, String)> {
+    fn peer_target(&self) -> Option<(PathBuf, String, String)> {
         if self.focus != Pane::Peers {
             return None;
         }
         let (live, _) = self.selected_room()?;
         let peer = self.peers().get(self.sel[2]).copied()?;
-        Some((live.path.clone(), peer.peer.card.name.clone()))
+        Some((
+            live.path.clone(),
+            peer.peer.transport.clone(),
+            label(&peer.peer),
+        ))
     }
 
     async fn on_key(&mut self, key: KeyEvent) -> bool {
@@ -270,31 +278,32 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.sel[pane] = self.sel[pane].saturating_sub(1),
             KeyCode::Char('/') => self.mode = Mode::Filter,
             KeyCode::Char(c @ ('a' | 'R')) => match self.pending_target() {
-                Some((path, peer)) => {
+                Some((path, peer, name)) => {
                     let remember = c == 'R';
                     let question = if remember {
-                        format!("Approve {peer} and trust them next time?")
+                        format!("Approve {name} and trust this identity next time?")
                     } else {
-                        format!("Approve {peer}?")
+                        format!("Approve {name}?")
                     };
                     self.confirm(question, path, Request::Approve { peer, remember });
                 }
                 None => self.flash("select a pending peer first".into()),
             },
             KeyCode::Char('r') => match self.pending_target() {
-                Some((path, peer)) => self.send(&path, Request::Reject { peer }).await,
+                Some((path, peer, _)) => self.send(&path, Request::Reject { peer }).await,
                 None => self.flash("select a pending peer first".into()),
             },
             KeyCode::Char('K') => match self.peer_target() {
-                Some((path, peer)) => {
-                    self.confirm(format!("Kick {peer}?"), path, Request::Kick { peer })
+                Some((path, peer, name)) => {
+                    self.confirm(format!("Kick {name}?"), path, Request::Kick { peer })
                 }
                 None => self.flash("select a peer in the Peers pane first".into()),
             },
             KeyCode::Char('c') => match self.selected_room() {
                 Some((live, room)) => {
-                    let (path, room) = (live.path.clone(), room.name.clone());
-                    self.confirm(format!("Close room {room}?"), path, Request::Close { room });
+                    let question = format!("Close room {}?", room.name);
+                    let (path, room) = (live.path.clone(), room.id.clone());
+                    self.confirm(question, path, Request::Close { room });
                 }
                 None => self.flash("no room selected".into()),
             },
@@ -324,7 +333,7 @@ impl App {
     }
 
     async fn send(&mut self, path: &Path, req: Request) {
-        let text = match call(path, &req).await {
+        let text = match ctl::call(path, &req).await {
             Ok(Response::Error(err)) => format!("error: {err}"),
             Ok(_) => "done".into(),
             Err(err) => format!("error: {err:#}"),
@@ -447,7 +456,7 @@ impl App {
         let table = Table::new(
             rows,
             [
-                Constraint::Length(10),
+                Constraint::Length(12),
                 Constraint::Length(8),
                 Constraint::Min(5),
             ],
@@ -462,9 +471,14 @@ impl App {
             .rooms()
             .into_iter()
             .map(|(live, room)| {
+                let role = if room.joined {
+                    room.role.as_str()
+                } else {
+                    "waiting for approval"
+                };
                 Row::new([
                     room.name.clone(),
-                    role_label(room.role).to_string(),
+                    role.to_string(),
                     room.peers.len().to_string(),
                     short(&live.ov.session).to_string(),
                 ])
@@ -475,9 +489,9 @@ impl App {
             rows,
             [
                 Constraint::Min(10),
-                Constraint::Length(7),
+                Constraint::Length(20),
                 Constraint::Length(6),
-                Constraint::Length(9),
+                Constraint::Length(12),
             ],
         )
         .header(header(["ROOM", "ROLE", "PEERS", "SESSION"]))
@@ -501,8 +515,8 @@ impl App {
             .map(|peer| {
                 let row = Row::new([
                     peer.peer.card.name.clone(),
-                    status_label(peer.status).to_string(),
-                    conn_label(peer.conn).to_string(),
+                    peer.status.as_str().to_string(),
+                    peer.conn.as_str().to_string(),
                     peer.latency_ms
                         .map(|ms| format!("{ms} ms"))
                         .unwrap_or_else(|| "-".into()),
@@ -616,78 +630,21 @@ impl App {
     }
 }
 
-async fn call(path: &Path, req: &Request) -> Result<Response> {
-    tokio::time::timeout(CALL_TIMEOUT, ctl::call(path, req)).await?
-}
-
 fn header<const N: usize>(titles: [&'static str; N]) -> Row<'static> {
     Row::new(titles).style(Style::new().add_modifier(Modifier::BOLD))
 }
 
-fn log_line(ov: &Overview, entry: &LogEntry) -> LogLine {
-    let room_id = entry
-        .room
-        .as_deref()
-        .or(entry.msg.as_ref().map(|msg| msg.room.as_str()));
-    let room = room_id
-        .map(|id| {
-            ov.rooms
-                .iter()
-                .find(|room| room.id == id)
-                .map_or(id, |room| room.name.as_str())
-                .to_string()
-        })
-        .unwrap_or_else(|| "-".into());
+fn log_line(entry: &LogEntry) -> LogLine {
     let (from, kind, body) = match &entry.msg {
-        Some(msg) => (msg.from.clone(), kind_label(msg.kind), msg.body.as_str()),
+        Some(msg) => (msg.from.clone(), msg.kind.as_str(), msg.body.as_str()),
         None => ("-".into(), "event", entry.text.as_str()),
     };
     LogLine {
         at: entry.at,
-        room,
+        room: entry.room.clone().unwrap_or_else(|| "-".into()),
         from,
         kind,
         body: body.lines().next().unwrap_or("").to_string(),
-    }
-}
-
-fn clock(at: u64) -> String {
-    let secs = at % 86_400;
-    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-}
-
-fn short(id: &str) -> &str {
-    id.get(..8).unwrap_or(id)
-}
-
-fn kind_label(kind: MsgKind) -> &'static str {
-    match kind {
-        MsgKind::HeadsUp => "heads_up",
-        MsgKind::Question => "question",
-        MsgKind::Answer => "answer",
-        MsgKind::Handoff => "handoff",
-    }
-}
-
-fn role_label(role: Role) -> &'static str {
-    match role {
-        Role::Host => "host",
-        Role::Member => "member",
-    }
-}
-
-fn status_label(status: PeerStatus) -> &'static str {
-    match status {
-        PeerStatus::Pending => "pending",
-        PeerStatus::Active => "active",
-    }
-}
-
-fn conn_label(conn: ConnType) -> &'static str {
-    match conn {
-        ConnType::Direct => "direct",
-        ConnType::Relay => "relay",
-        ConnType::Unknown => "-",
     }
 }
 
@@ -698,7 +655,7 @@ mod tests {
     #[test]
     fn clock_and_short() {
         assert_eq!(clock(86_400 + 3_723), "01:02:03");
-        assert_eq!(short("abcdef0123456789"), "abcdef01");
+        assert_eq!(short("abcdef0123456789xyz"), "abcdef0123456789");
         assert_eq!(short("abc"), "abc");
     }
 }

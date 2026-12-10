@@ -8,9 +8,10 @@ use serde::Serialize;
 
 use crate::ctl::{self, Request, Response};
 use crate::identity;
-use crate::session::{ConnType, LogEntry, Overview, PeerStatus, Role};
+use crate::session::{LogEntry, Overview, PeerStatus, Role, clean, label, matches, short};
 
-const NO_SESSIONS: &str = "no agent-p2p sessions running";
+pub const NO_SESSIONS: &str =
+    "No agent-p2p sessions. Load the MCP server in your coding agent (agent-p2p install claude).";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
@@ -42,7 +43,7 @@ pub enum Cmd {
     },
     /// Refuse a waiting peer
     Reject { peer: String },
-    /// Stop trusting a remembered peer
+    /// Stop trusting a remembered peer (identity key or remembered name)
     Forget { peer: String },
     /// Remove a peer
     Kick { peer: String },
@@ -81,15 +82,15 @@ pub async fn run(cmd: Cmd) -> Result<()> {
                 peer: peer.clone(),
                 remember,
             };
-            on_peer(&home, &req, &peer, "approved").await
+            on_peer(&home, req, &peer, "approved").await
         }
         Cmd::Reject { peer } => {
             let req = Request::Reject { peer: peer.clone() };
-            on_peer(&home, &req, &peer, "rejected").await
+            on_peer(&home, req, &peer, "rejected").await
         }
         Cmd::Kick { peer } => {
             let req = Request::Kick { peer: peer.clone() };
-            on_peer(&home, &req, &peer, "kicked").await
+            on_peer(&home, req, &peer, "kicked").await
         }
         Cmd::Forget { peer } => {
             if identity::remove_known(&home, &peer)? {
@@ -116,37 +117,14 @@ fn session_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| *c == '\n' || !c.is_control())
-        .collect()
+pub fn clock(at: u64) -> String {
+    let secs = at % 86_400;
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
-}
-
-fn role(role: Role) -> &'static str {
-    match role {
-        Role::Host => "host",
-        Role::Member => "member",
-    }
-}
-
-fn status(status: PeerStatus) -> &'static str {
-    match status {
-        PeerStatus::Pending => "pending",
-        PeerStatus::Active => "active",
-    }
-}
-
-fn conn(conn: ConnType) -> &'static str {
-    match conn {
-        ConnType::Direct => "direct",
-        ConnType::Relay => "relay",
-        ConnType::Unknown => "-",
-    }
 }
 
 async fn overviews(home: &Path) -> Result<Vec<(PathBuf, Overview)>> {
@@ -173,6 +151,9 @@ async fn ls(home: &Path, json: bool) -> Result<()> {
             .rooms
             .iter()
             .map(|r| {
+                if !r.joined {
+                    return format!("{} (waiting for approval)", clean(&r.name));
+                }
                 let pending = r
                     .peers
                     .iter()
@@ -181,7 +162,7 @@ async fn ls(home: &Path, json: bool) -> Result<()> {
                 format!(
                     "{} ({}, {} peers, {} pending)",
                     clean(&r.name),
-                    role(r.role),
+                    r.role.as_str(),
                     r.peers.len() - pending,
                     pending
                 )
@@ -203,7 +184,11 @@ async fn ls(home: &Path, json: bool) -> Result<()> {
 async fn peers(home: &Path, json: bool) -> Result<()> {
     let all = overviews(home).await?;
     if json {
-        return print_json(&all.iter().map(|(_, o)| o).collect::<Vec<_>>());
+        let rooms: Vec<_> = all
+            .iter()
+            .map(|(_, o)| serde_json::json!({ "session": o.session, "rooms": o.rooms }))
+            .collect();
+        return print_json(&rooms);
     }
     if all.is_empty() {
         println!("{NO_SESSIONS}");
@@ -215,12 +200,12 @@ async fn peers(home: &Path, json: bool) -> Result<()> {
     }
     for (_, o) in &all {
         for r in &o.rooms {
-            println!(
-                "{} ({}) in session {}",
-                clean(&r.name),
-                role(r.role),
-                o.session
-            );
+            let role = if r.joined {
+                r.role.as_str()
+            } else {
+                "waiting for approval"
+            };
+            println!("{} ({role}) in session {}", clean(&r.name), o.session);
             if r.peers.is_empty() {
                 println!("  no peers");
             }
@@ -228,13 +213,19 @@ async fn peers(home: &Path, json: bool) -> Result<()> {
                 let latency = p
                     .latency_ms
                     .map_or_else(|| "-".to_string(), |ms| format!("{ms}ms"));
+                let twins = r
+                    .peers
+                    .iter()
+                    .filter(|q| q.peer.card.name == p.peer.card.name)
+                    .count();
+                let dup = if twins > 1 { "  (duplicate name)" } else { "" };
                 println!(
-                    "  {}  {}  {}  {}  {}",
-                    clean(&p.peer.card.name),
-                    status(p.status),
-                    conn(p.conn),
+                    "  {}  {}  {}  {}  transport {}{dup}",
+                    label(&p.peer),
+                    p.status.as_str(),
+                    p.conn.as_str(),
                     latency,
-                    p.peer.identity
+                    p.peer.transport
                 );
                 if !p.peer.card.working_on.is_empty() {
                     println!("    working on: {}", clean(&p.peer.card.working_on));
@@ -250,19 +241,29 @@ async fn peers(home: &Path, json: bool) -> Result<()> {
 
 fn print_entry(session: &str, entry: &LogEntry, json: bool) -> Result<()> {
     if json {
-        return print_json(entry);
+        let mut value = serde_json::to_value(entry)?;
+        value["session"] = session.into();
+        return print_json(&value);
     }
-    let secs = entry.at % 86_400;
     let room = entry
         .room
         .as_deref()
         .map(|r| format!(" [{}]", clean(r)))
         .unwrap_or_default();
+    let body = entry
+        .msg
+        .as_ref()
+        .map(|m| {
+            let line: String = clean(m.body.lines().next().unwrap_or(""))
+                .chars()
+                .take(80)
+                .collect();
+            format!(": {line}")
+        })
+        .unwrap_or_default();
     println!(
-        "{:02}:{:02}:{:02} {session}{room} {}",
-        secs / 3600,
-        secs / 60 % 60,
-        secs % 60,
+        "{} UTC {session}{room} {}{body}",
+        clock(entry.at),
         clean(&entry.text)
     );
     Ok(())
@@ -273,7 +274,9 @@ async fn log(home: &Path, follow: bool, json: bool) -> Result<()> {
     loop {
         let sessions = ctl::list_sessions(home).await?;
         if sessions.is_empty() && !follow {
-            println!("{NO_SESSIONS}");
+            if !json {
+                println!("{NO_SESSIONS}");
+            }
             return Ok(());
         }
         let mut batch = vec![];
@@ -304,48 +307,74 @@ async fn log(home: &Path, follow: bool, json: bool) -> Result<()> {
     }
 }
 
-async fn on_peer(home: &Path, req: &Request, peer: &str, done: &str) -> Result<()> {
-    let sessions = ctl::list_sessions(home).await?;
-    if sessions.is_empty() {
+async fn on_peer(home: &Path, req: Request, peer: &str, done: &str) -> Result<()> {
+    let all = overviews(home).await?;
+    if all.is_empty() {
         bail!(NO_SESSIONS);
     }
-    let mut hits = vec![];
-    let mut errors = vec![];
-    for path in &sessions {
-        match ask(path, req).await {
-            Ok(_) => hits.push(session_name(path)),
-            Err(e) => errors.push(format!("  {}: {e:#}", session_name(path))),
-        }
-    }
-    if !hits.is_empty() {
-        println!("{done} {peer} in session {}", hits.join(", "));
-        return Ok(());
-    }
     let pending_only = !matches!(req, Request::Kick { .. });
-    let candidates: Vec<String> = overviews(home)
-        .await?
+    let candidates: Vec<(&Path, &str, &crate::proto::Peer, String)> = all
         .iter()
-        .flat_map(|(_, o)| o.rooms.iter())
-        .flat_map(|r| r.peers.iter().map(move |p| (r, p)))
-        .filter(|(_, p)| !pending_only || p.status == PeerStatus::Pending)
-        .map(|(r, p)| {
-            format!(
-                "  {} ({}) in {}",
-                clean(&p.peer.card.name),
-                p.peer.identity,
-                clean(&r.name)
-            )
+        .flat_map(|(path, o)| {
+            o.rooms
+                .iter()
+                .filter(|r| r.role == Role::Host)
+                .flat_map(move |r| r.peers.iter().map(move |p| (path, o, r, p)))
+        })
+        .filter(|(_, _, _, p)| !pending_only || p.status == PeerStatus::Pending)
+        .map(|(path, o, r, p)| {
+            let line = format!(
+                "  {} transport {} in {} (session {})",
+                label(&p.peer),
+                p.peer.transport,
+                clean(&r.name),
+                o.session
+            );
+            (path.as_path(), o.session.as_str(), &p.peer, line)
         })
         .collect();
-    let candidates = if candidates.is_empty() {
-        "  none".to_string()
+    let exact: Vec<_> = candidates
+        .iter()
+        .filter(|(_, _, p, _)| p.transport == peer)
+        .collect();
+    let hits: Vec<_> = if exact.is_empty() {
+        candidates
+            .iter()
+            .filter(|(_, _, p, _)| matches(p, peer))
+            .collect()
     } else {
-        candidates.join("\n")
+        exact
     };
-    bail!(
-        "no session took {peer}:\n{}\ncandidates:\n{candidates}",
-        errors.join("\n")
-    )
+    let list = |items: &[&(&Path, &str, &crate::proto::Peer, String)]| {
+        if items.is_empty() {
+            "  none".to_string()
+        } else {
+            items
+                .iter()
+                .map(|c| c.3.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+    let Some((path, session, target, _)) = hits.first() else {
+        let all: Vec<_> = candidates.iter().collect();
+        bail!("no peer matches {peer}, candidates:\n{}", list(&all));
+    };
+    if hits.iter().any(|h| h.0 != *path) {
+        bail!("{peer} matches peers in several sessions:\n{}", list(&hits));
+    }
+    let transport = target.transport.clone();
+    let req = match req {
+        Request::Approve { remember, .. } => Request::Approve {
+            peer: transport,
+            remember,
+        },
+        Request::Reject { .. } => Request::Reject { peer: transport },
+        _ => Request::Kick { peer: transport },
+    };
+    ask(path, &req).await?;
+    println!("{done} {} in session {session}", label(target));
+    Ok(())
 }
 
 async fn hosted_room(home: &Path, wanted: Option<String>) -> Result<(PathBuf, String, String)> {
@@ -367,7 +396,11 @@ async fn hosted_room(home: &Path, wanted: Option<String>) -> Result<(PathBuf, St
     }
     let matching: Vec<_> = rooms
         .iter()
-        .filter(|(_, id, name)| wanted.as_ref().is_none_or(|w| w == id || w == name))
+        .filter(|(_, id, name)| {
+            wanted.as_ref().is_none_or(|w| {
+                w == id || w == name || (!w.is_empty() && id.starts_with(w.as_str()))
+            })
+        })
         .collect();
     if let [one] = matching.as_slice() {
         return Ok((*one).clone());
@@ -375,7 +408,12 @@ async fn hosted_room(home: &Path, wanted: Option<String>) -> Result<(PathBuf, St
     let list = rooms
         .iter()
         .map(|(path, id, name)| {
-            format!("  {} ({id}) in session {}", clean(name), session_name(path))
+            format!(
+                "  {} ({}) in session {}",
+                clean(name),
+                short(id),
+                session_name(path)
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");

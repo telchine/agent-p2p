@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,7 @@ use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMode, RelayUrl, SecretKey, TransportAddr,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
 
 use crate::identity;
@@ -23,7 +24,11 @@ pub const RATE_LIMIT: usize = 10;
 pub const RATE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const LOG_KEEP: usize = 1000;
 const UNREAD_KEEP: usize = 1000;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const INBOUND_LIMIT: usize = 100;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_HANDSHAKES: usize = 32;
+const LINK_QUEUE: usize = 256;
+const ERROR_LOG_EVERY: Duration = Duration::from_secs(60);
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
 const ONLINE_WAIT: Duration = Duration::from_secs(10);
 
@@ -55,6 +60,34 @@ pub enum ConnType {
     Unknown,
 }
 
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Host => "host",
+            Role::Member => "member",
+        }
+    }
+}
+
+impl PeerStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeerStatus::Pending => "pending",
+            PeerStatus::Active => "active",
+        }
+    }
+}
+
+impl ConnType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConnType::Direct => "direct",
+            ConnType::Relay => "relay",
+            ConnType::Unknown => "-",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Overview {
     pub session: String,
@@ -70,6 +103,7 @@ pub struct RoomView {
     pub id: String,
     pub name: String,
     pub role: Role,
+    pub joined: bool,
     pub peers: Vec<PeerView>,
 }
 
@@ -111,6 +145,7 @@ pub struct Session {
     endpoint: Endpoint,
     relay: Option<RelayOpts>,
     direct_only: bool,
+    stopped: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -121,6 +156,7 @@ struct State {
     log: VecDeque<LogEntry>,
     next_seq: u64,
     sent: HashMap<String, VecDeque<Instant>>,
+    last_incoming_error: Option<Instant>,
 }
 
 struct Room {
@@ -132,6 +168,8 @@ struct Room {
     invites: Vec<Invite>,
     members: HashMap<String, Member>,
     uplink: Option<PeerLink>,
+    relay: Option<RelayUrl>,
+    flood_logged: bool,
 }
 
 struct Invite {
@@ -148,17 +186,23 @@ struct Member {
 #[derive(Clone)]
 struct PeerLink {
     conn: Connection,
-    tx: mpsc::UnboundedSender<Frame>,
+    tx: mpsc::Sender<Frame>,
 }
 
 impl PeerLink {
     fn same(&self, other: &PeerLink) -> bool {
         self.tx.same_channel(&other.tx)
     }
+
+    fn send(&self, frame: Frame) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(frame) {
+            self.conn.close(2u32.into(), b"too slow");
+        }
+    }
 }
 
 fn spawn_link(conn: Connection, mut send: SendStream) -> PeerLink {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
+    let (tx, mut rx) = mpsc::channel::<Frame>(LINK_QUEUE);
     let closer = conn.clone();
     tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
@@ -174,25 +218,35 @@ fn spawn_link(conn: Connection, mut send: SendStream) -> PeerLink {
     PeerLink { conn, tx }
 }
 
-fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"'))
-        .take(64)
-        .collect()
+pub fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(200).collect()
 }
 
-fn short(transport: &str) -> &str {
-    transport.get(..10).unwrap_or(transport)
+pub fn short(id: &str) -> &str {
+    id.get(..16).unwrap_or(id)
 }
 
-fn label(peer: &Peer) -> String {
-    let name = clean(&peer.card.name);
+pub fn label(peer: &Peer) -> String {
+    let name: String = clean(&peer.card.name).chars().take(64).collect();
     let name = if name.is_empty() {
         "anonymous"
     } else {
         name.as_str()
     };
-    format!("{name} ({})", short(&peer.transport))
+    let key = if peer.identity.is_empty() {
+        &peer.transport
+    } else {
+        &peer.identity
+    };
+    format!("{name} ({})", short(key))
+}
+
+pub fn matches(peer: &Peer, query: &str) -> bool {
+    !query.is_empty()
+        && (peer.card.name == query
+            || peer.identity == query
+            || label(peer) == query
+            || peer.transport.starts_with(query))
 }
 
 fn broadcast(room: &Room, frame: &Frame, except: Option<&str>) {
@@ -201,9 +255,14 @@ fn broadcast(room: &Room, frame: &Frame, except: Option<&str>) {
             continue;
         }
         if let Some(link) = &m.link {
-            let _ = link.tx.send(frame.clone());
+            link.send(frame.clone());
         }
     }
+}
+
+fn capped(mut peer: Peer) -> Peer {
+    peer.card = peer.card.capped();
+    peer
 }
 
 fn apply_welcome(room: &mut Room, name: &str, members: &[Peer]) {
@@ -215,7 +274,7 @@ fn apply_welcome(room: &mut Room, name: &str, members: &[Peer]) {
             (
                 p.transport.clone(),
                 Member {
-                    peer: p.clone(),
+                    peer: capped(p.clone()),
                     status: PeerStatus::Active,
                     link: None,
                 },
@@ -250,7 +309,7 @@ impl State {
         let room = msg.room.clone();
         self.log(
             Some(&room),
-            format!("{} -> you: {:?}", msg.from, msg.kind),
+            format!("{} -> you: {}", msg.from, msg.kind.as_str()),
             Some(msg.clone()),
         );
         self.unread.push_back(msg);
@@ -259,7 +318,7 @@ impl State {
         }
     }
 
-    fn rate_ok(&mut self, key: &str) -> bool {
+    fn rate_ok(&mut self, key: &str, limit: usize) -> bool {
         let now = Instant::now();
         let stamps = self.sent.entry(key.to_string()).or_default();
         while stamps
@@ -268,7 +327,11 @@ impl State {
         {
             stamps.pop_front();
         }
-        stamps.len() < RATE_LIMIT
+        stamps.len() < limit
+    }
+
+    fn forget_rates(&mut self, id: &str) {
+        self.sent.retain(|key, _| !key.contains(id));
     }
 
     fn record_sent(&mut self, key: &str) {
@@ -297,32 +360,49 @@ impl State {
     fn resolve(
         &self,
         query: &str,
+        room: Option<&str>,
         want: impl Fn(&Room, &Member) -> bool,
     ) -> Result<(String, String)> {
         ensure!(!query.is_empty(), "name a peer");
-        let mut hits = Vec::new();
-        for room in self.rooms.values() {
-            for m in room.members.values().filter(|m| want(room, m)) {
-                let t = &m.peer.transport;
-                if t == query {
-                    return Ok((room.id.clone(), t.clone()));
-                }
-                if m.peer.card.name == query || m.peer.identity == query || t.starts_with(query) {
-                    hits.push((room.id.clone(), t.clone(), label(&m.peer)));
-                }
-            }
-        }
-        match hits.len() {
-            0 => bail!("no peer matches {query}"),
-            1 => {
-                let (room, transport, _) = hits.remove(0);
-                Ok((room, transport))
-            }
+        let room = room.map(|r| self.find_room(r)).transpose()?;
+        let candidates: Vec<(&Room, &Member)> = self
+            .rooms
+            .values()
+            .filter(|r| room.as_ref().is_none_or(|id| *id == r.id))
+            .flat_map(|r| r.members.values().map(move |m| (r, m)))
+            .filter(|(r, m)| want(r, m))
+            .collect();
+        let exact: Vec<_> = candidates
+            .iter()
+            .filter(|(_, m)| m.peer.transport == query)
+            .copied()
+            .collect();
+        let hits: Vec<_> = if exact.is_empty() {
+            candidates
+                .into_iter()
+                .filter(|(_, m)| matches(&m.peer, query))
+                .collect()
+        } else {
+            exact
+        };
+        match hits.as_slice() {
+            [(r, m)] => Ok((r.id.clone(), m.peer.transport.clone())),
+            [] => bail!("no peer matches {query}"),
             _ => {
-                let names: Vec<String> = hits.into_iter().map(|h| h.2).collect();
+                let list: Vec<String> = hits
+                    .iter()
+                    .map(|(r, m)| {
+                        format!(
+                            "{} transport {} in room {}",
+                            label(&m.peer),
+                            m.peer.transport,
+                            r.name
+                        )
+                    })
+                    .collect();
                 bail!(
-                    "{query} matches several peers ({}); use a longer transport id",
-                    names.join(", ")
+                    "{query} matches several peers: {}. Use the full transport id, and the room if the peer is in several",
+                    list.join("; ")
                 )
             }
         }
@@ -351,7 +431,7 @@ impl State {
             return;
         };
         if let Some(link) = &m.link {
-            let _ = link.tx.send(frame);
+            link.send(frame);
         }
         if m.status == PeerStatus::Active {
             broadcast(
@@ -363,6 +443,7 @@ impl State {
             );
         }
         let name = room.name.clone();
+        self.forget_rates(transport);
         self.log(Some(&name), format!("{verb} {}", label(&m.peer)), None);
     }
 
@@ -376,8 +457,12 @@ impl State {
             .iter()
             .chain(room.members.values().filter_map(|m| m.link.as_ref()));
         for link in links {
-            let _ = link.tx.send(Frame::Bye);
+            link.send(Frame::Bye);
             conns.push(link.conn.clone());
+        }
+        self.forget_rates(id);
+        for t in room.members.keys() {
+            self.forget_rates(t);
         }
         let text = match room.role {
             Role::Host => format!("closed room {}", room.name),
@@ -416,15 +501,29 @@ pub fn conn_info(conn: &Connection) -> (ConnType, Option<u64>) {
 }
 
 async fn accept_loop(session: Weak<Session>, endpoint: Endpoint) {
+    let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     while let Some(incoming) = endpoint.accept().await {
         let Some(session) = session.upgrade() else {
             break;
         };
+        let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
         tokio::spawn(async move {
-            if let Err(e) = session.clone().host_conn(incoming).await {
-                session
-                    .state()
-                    .log(None, format!("incoming connection failed: {e:#}"), None);
+            if let Err(e) = session.clone().host_conn(incoming, permit).await {
+                let mut st = session.state();
+                if st
+                    .last_incoming_error
+                    .is_none_or(|t| t.elapsed() >= ERROR_LOG_EVERY)
+                {
+                    st.last_incoming_error = Some(Instant::now());
+                    st.log(
+                        None,
+                        clean(&format!("incoming connection failed: {e:#}")),
+                        None,
+                    );
+                }
             }
         });
     }
@@ -459,14 +558,11 @@ impl Session {
             endpoint: endpoint.clone(),
             relay,
             direct_only,
+            stopped: AtomicBool::new(false),
             state: Mutex::new(State::default()),
         });
         tokio::spawn(accept_loop(Arc::downgrade(&session), endpoint));
         Ok(session)
-    }
-
-    pub fn id(&self) -> &str {
-        &self.id
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -489,9 +585,14 @@ impl Session {
         }
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
     pub async fn open_room(&self, name: &str, card: Card) -> Result<String> {
-        let name = clean(name.trim());
+        let name: String = clean(name.trim()).chars().take(64).collect();
         ensure!(!name.is_empty(), "a room needs a name");
+        card.validate()?;
         let id = random_token();
         {
             let mut st = self.state();
@@ -506,6 +607,8 @@ impl Session {
                     invites: vec![],
                     members: HashMap::new(),
                     uplink: None,
+                    relay: None,
+                    flood_logged: false,
                 },
             );
             st.log(Some(&name), format!("opened room {name}"), None);
@@ -558,17 +661,21 @@ impl Session {
         .to_link()
     }
 
-    async fn host_conn(self: Arc<Self>, incoming: Incoming) -> Result<()> {
-        let conn = timeout(HANDSHAKE_TIMEOUT, incoming)
-            .await
-            .context("handshake timed out")??;
+    async fn host_conn(
+        self: Arc<Self>,
+        incoming: Incoming,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<()> {
+        let (conn, send, recv, hello) = timeout(HANDSHAKE_TIMEOUT, async {
+            let conn = incoming.await?;
+            let (send, mut recv) = conn.accept_bi().await?;
+            let hello = read_frame(&mut recv).await?;
+            anyhow::Ok((conn, send, recv, hello))
+        })
+        .await
+        .context("handshake timed out")??;
+        drop(permit);
         let transport = conn.remote_id().to_string();
-        let (send, mut recv) = timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
-            .await
-            .context("peer opened no stream")??;
-        let hello = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv))
-            .await
-            .context("peer sent no hello")??;
         let Some(Frame::Hello {
             invite_secret,
             card,
@@ -581,7 +688,7 @@ impl Session {
         };
         let link = spawn_link(conn.clone(), send);
         let reject = |reason: &str| {
-            let _ = link.tx.send(Frame::Rejected {
+            link.send(Frame::Rejected {
                 reason: reason.to_string(),
             });
         };
@@ -594,7 +701,7 @@ impl Session {
         let peer = Peer {
             identity: claimed,
             transport: transport.clone(),
-            card,
+            card: card.capped(),
         };
         let (room_id, expires) = {
             let mut st = self.state();
@@ -610,6 +717,10 @@ impl Session {
                 reject("the room is closed");
                 return Ok(());
             };
+            if room.members.contains_key(&transport) {
+                reject("you are already in this room");
+                return Ok(());
+            }
             room.members.insert(
                 transport.clone(),
                 Member {
@@ -627,13 +738,12 @@ impl Session {
                     None,
                 );
             } else {
-                let _ = link.tx.send(Frame::Pending);
+                link.send(Frame::Pending);
                 st.log(
                     Some(&name),
                     format!(
-                        "{} wants to join {name}. Approve with: agent-p2p approve {}",
-                        label(&peer),
-                        short(&transport)
+                        "{} wants to join {name}. Approve with: agent-p2p approve {transport}",
+                        label(&peer)
                     ),
                     None,
                 );
@@ -690,7 +800,7 @@ impl Session {
                 .map(|m| m.peer.clone()),
         );
         if let Some(link) = link {
-            let _ = link.tx.send(Frame::Welcome {
+            link.send(Frame::Welcome {
                 room_name: room.name.clone(),
                 members,
             });
@@ -734,6 +844,11 @@ impl Session {
     }
 
     fn host_forward(&self, room_id: &str, sender: &str, mut msg: Msg) {
+        enum Dest {
+            All,
+            Me,
+            Peer(String, Option<PeerLink>),
+        }
         let me = self.transport();
         let mut st = self.state();
         let Some(room) = st.rooms.get(room_id) else {
@@ -749,15 +864,28 @@ impl Session {
         let from = label(&from.peer);
         let room_name = room.name.clone();
         if let Err(e) = validate_msg(&msg) {
-            st.log(
-                Some(&room_name),
-                format!("dropped a message from {from}: {e}"),
-                None,
-            );
+            let text = clean(&format!("dropped a message from {from}: {e}"));
+            st.log(Some(&room_name), text, None);
             return;
         }
+        let dest = match msg.to.as_deref() {
+            None => Dest::All,
+            Some(to) if to == me => Dest::Me,
+            Some(to) => match room
+                .members
+                .get(to)
+                .filter(|m| m.status == PeerStatus::Active && to != sender)
+            {
+                Some(m) => Dest::Peer(label(&m.peer), m.link.clone()),
+                None => {
+                    let text = format!("dropped a message from {from} to an unknown peer");
+                    st.log(Some(&room_name), text, None);
+                    return;
+                }
+            },
+        };
         let key = format!("{sender}>{}", msg.to.as_deref().unwrap_or("all"));
-        if !st.rate_ok(&key) {
+        if !st.rate_ok(&key, RATE_LIMIT) {
             st.log(
                 Some(&room_name),
                 format!("dropped a message from {from}: rate limit"),
@@ -768,54 +896,43 @@ impl Session {
         st.record_sent(&key);
         msg.from = from;
         msg.room = room_name.clone();
-        let Some(room) = st.rooms.get(room_id) else {
-            return;
-        };
-        let to_me = match msg.to.as_deref() {
-            None => {
-                broadcast(room, &Frame::Msg(msg.clone()), Some(sender));
-                true
+        match dest {
+            Dest::All => {
+                if let Some(room) = st.rooms.get(room_id) {
+                    broadcast(room, &Frame::Msg(msg.clone()), Some(sender));
+                }
+                st.deliver(msg);
             }
-            Some(to) if to == me => true,
-            Some(to) => {
-                let target = room
-                    .members
-                    .get(to)
-                    .filter(|m| m.status == PeerStatus::Active && to != sender);
-                let to_label = target.map(|m| label(&m.peer));
-                let link = target.and_then(|m| m.link.clone());
-                let (Some(link), Some(to_label)) = (link, to_label) else {
-                    st.log(
-                        Some(&room_name),
-                        format!("dropped a message from {} to an unknown peer", msg.from),
-                        None,
-                    );
-                    return;
-                };
-                let _ = link.tx.send(Frame::Msg(msg.clone()));
-                let text = format!("{} -> {to_label}: {:?}", msg.from, msg.kind);
-                st.log(Some(&room_name), text, Some(msg.clone()));
-                false
+            Dest::Me => st.deliver(msg),
+            Dest::Peer(to_label, link) => {
+                if let Some(link) = link {
+                    link.send(Frame::Msg(msg.clone()));
+                }
+                let text = format!("{} -> {to_label}: {}", msg.from, msg.kind.as_str());
+                st.log(Some(&room_name), text, Some(msg));
             }
-        };
-        if to_me {
-            st.deliver(msg);
         }
     }
 
     fn host_card_update(&self, room_id: &str, transport: &str, card: Card) {
         let mut st = self.state();
+        let active = st
+            .rooms
+            .get(room_id)
+            .and_then(|r| r.members.get(transport))
+            .is_some_and(|m| m.status == PeerStatus::Active);
+        let key = format!("card@{transport}");
+        if !active || !st.rate_ok(&key, RATE_LIMIT) {
+            return;
+        }
+        st.record_sent(&key);
         let Some(room) = st.rooms.get_mut(room_id) else {
             return;
         };
-        let Some(member) = room
-            .members
-            .get_mut(transport)
-            .filter(|m| m.status == PeerStatus::Active)
-        else {
+        let Some(member) = room.members.get_mut(transport) else {
             return;
         };
-        member.peer.card = card;
+        member.peer.card = card.capped();
         let peer = member.peer.clone();
         broadcast(
             room,
@@ -830,15 +947,32 @@ impl Session {
         );
     }
 
+    async fn release_relay(&self, url: Option<RelayUrl>) {
+        let Some(url) = url else {
+            return;
+        };
+        let own = self.relay.as_ref().is_some_and(|r| r.url == url);
+        let used = self
+            .state()
+            .rooms
+            .values()
+            .any(|r| r.relay.as_ref() == Some(&url));
+        if !own && !used {
+            self.endpoint.remove_relay(&url).await;
+        }
+    }
+
     pub async fn join(self: &Arc<Self>, link: &str, card: Card) -> Result<JoinState> {
         let ticket = Ticket::from_link(link)?;
         ensure!(
             !ticket.is_expired(),
             "this invite has expired; ask the host for a new one"
         );
+        card.validate()?;
         let already = self.state().rooms.contains_key(&ticket.room);
         ensure!(!already, "you are already in this room");
-        if let Some(url) = &ticket.relay {
+        let own = |url: &RelayUrl| self.relay.as_ref().is_some_and(|r| r.url == *url);
+        if let Some(url) = ticket.relay.as_ref().filter(|u| !own(u)) {
             let mut config = RelayConfig::from(url.clone());
             if let Some(token) = &ticket.relay_token {
                 config = config.with_auth_token(token.clone());
@@ -847,6 +981,14 @@ impl Session {
                 .insert_relay(url.clone(), Arc::new(config))
                 .await;
         }
+        let result = self.connect_join(&ticket, card).await;
+        if !matches!(result, Ok(JoinState::Pending | JoinState::Joined { .. })) {
+            self.release_relay(ticket.relay.clone()).await;
+        }
+        result
+    }
+
+    async fn connect_join(self: &Arc<Self>, ticket: &Ticket, card: Card) -> Result<JoinState> {
         let conn = self
             .endpoint
             .connect(ticket.host.clone(), ALPN)
@@ -855,7 +997,7 @@ impl Session {
         let (send, mut recv) = conn.open_bi().await?;
         let link = spawn_link(conn.clone(), send);
         let signature = identity::sign_binding(&self.identity, &card, &self.transport())?;
-        let _ = link.tx.send(Frame::Hello {
+        link.send(Frame::Hello {
             invite_secret: ticket.secret.clone(),
             card: card.clone(),
             identity: self.identity.public().to_string(),
@@ -866,10 +1008,15 @@ impl Session {
             .context("the host did not answer")??;
         let state = match first {
             Some(Frame::Pending) => JoinState::Pending,
-            Some(Frame::Welcome { room_name, members }) => JoinState::Joined { room_name, members },
+            Some(Frame::Welcome { room_name, members }) => JoinState::Joined {
+                room_name,
+                members: members.into_iter().map(capped).collect(),
+            },
             Some(Frame::Rejected { reason }) => {
                 conn.close(0u32.into(), b"rejected");
-                return Ok(JoinState::Rejected { reason });
+                return Ok(JoinState::Rejected {
+                    reason: clean(&reason),
+                });
             }
             _ => {
                 conn.close(1u32.into(), b"protocol");
@@ -886,6 +1033,8 @@ impl Session {
                 invites: vec![],
                 members: HashMap::new(),
                 uplink: Some(link.clone()),
+                relay: ticket.relay.clone(),
+                flood_logged: false,
             };
             match &state {
                 JoinState::Joined { room_name, members } => {
@@ -920,7 +1069,7 @@ impl Session {
             st.rooms.insert(ticket.room.clone(), room);
             st.log(Some(&name), text, None);
         }
-        tokio::spawn(self.clone().member_read(ticket.room, link, recv));
+        tokio::spawn(self.clone().member_read(ticket.room.clone(), link, recv));
         Ok(state)
     }
 
@@ -929,7 +1078,7 @@ impl Session {
             let frame = match read_frame(&mut recv).await {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break "the host closed the connection".to_string(),
-                Err(e) => break format!("connection to the host lost: {e}"),
+                Err(e) => break clean(&format!("connection to the host lost: {e}")),
             };
             let mut st = self.state();
             let Some(room) = st
@@ -941,6 +1090,7 @@ impl Session {
                 return;
             };
             let name = room.name.clone();
+            let joined = room.joined;
             match frame {
                 Frame::Welcome { room_name, members } => {
                     apply_welcome(room, &room_name, &members);
@@ -948,6 +1098,7 @@ impl Session {
                     st.log(Some(&name), format!("joined room {name}"), None);
                 }
                 Frame::Joined { peer } => {
+                    let peer = capped(peer);
                     let text = format!("{} joined", label(&peer));
                     room.members.insert(
                         peer.transport.clone(),
@@ -961,20 +1112,35 @@ impl Session {
                 }
                 Frame::Left { peer } => {
                     if let Some(m) = room.members.remove(&peer) {
+                        st.forget_rates(&peer);
                         st.log(Some(&name), format!("{} left", label(&m.peer)), None);
                     }
                 }
                 Frame::CardUpdate { peer } => {
                     if let Some(m) = room.members.get_mut(&peer.transport) {
-                        m.peer.card = peer.card;
+                        m.peer.card = peer.card.capped();
                         let text = format!("{} updated their card", label(&m.peer));
                         st.log(Some(&name), text, None);
                     }
                 }
                 Frame::Msg(mut msg) => {
-                    if validate_msg(&msg).is_ok() {
+                    if !joined || validate_msg(&msg).is_err() {
+                        continue;
+                    }
+                    let key = format!("in@{room_id}");
+                    if st.rate_ok(&key, INBOUND_LIMIT) {
+                        st.record_sent(&key);
+                        if let Some(room) = st.rooms.get_mut(&room_id) {
+                            room.flood_logged = false;
+                        }
                         msg.room = name;
                         st.deliver(msg);
+                    } else if let Some(room) = st.rooms.get_mut(&room_id)
+                        && !room.flood_logged
+                    {
+                        room.flood_logged = true;
+                        let text = "too many messages from this room; dropping some".to_string();
+                        st.log(Some(&name), text, None);
                     }
                 }
                 Frame::Rejected { reason } => {
@@ -986,28 +1152,34 @@ impl Session {
             }
         };
         link.conn.close(0u32.into(), b"bye");
-        let mut st = self.state();
-        let current = st
-            .rooms
-            .get(&room_id)
-            .and_then(|r| r.uplink.as_ref())
-            .is_some_and(|l| l.same(&link));
-        if !current {
-            return;
-        }
-        if let Some(room) = st.rooms.remove(&room_id) {
+        let relay = {
+            let mut st = self.state();
+            let current = st
+                .rooms
+                .get(&room_id)
+                .and_then(|r| r.uplink.as_ref())
+                .is_some_and(|l| l.same(&link));
+            if !current {
+                return;
+            }
+            let Some(room) = st.rooms.remove(&room_id) else {
+                return;
+            };
+            st.forget_rates(&room_id);
             st.log(Some(&room.name), reason, None);
-        }
+            room.relay
+        };
+        self.release_relay(relay).await;
     }
 
     pub async fn approve(&self, peer: &str, remember: bool) -> Result<()> {
         let joiner = {
             let mut st = self.state();
             let (room_id, transport) = st
-                .resolve(peer, |r, m| {
+                .resolve(peer, None, |r, m| {
                     r.role == Role::Host && m.status == PeerStatus::Pending
                 })
-                .with_context(|| format!("no waiting peer matches {peer}"))?;
+                .with_context(|| format!("no single waiting peer matches {peer}"))?;
             let joiner = self
                 .admit(&mut st, &room_id, &transport)
                 .context("that peer is gone")?;
@@ -1028,10 +1200,10 @@ impl Session {
     pub async fn reject(&self, peer: &str) -> Result<()> {
         let mut st = self.state();
         let (room_id, transport) = st
-            .resolve(peer, |r, m| {
+            .resolve(peer, None, |r, m| {
                 r.role == Role::Host && m.status == PeerStatus::Pending
             })
-            .with_context(|| format!("no waiting peer matches {peer}"))?;
+            .with_context(|| format!("no single waiting peer matches {peer}"))?;
         st.remove_member(
             &room_id,
             &transport,
@@ -1046,8 +1218,8 @@ impl Session {
     pub async fn kick(&self, peer: &str) -> Result<()> {
         let mut st = self.state();
         let (room_id, transport) = st
-            .resolve(peer, |r, _| r.role == Role::Host)
-            .with_context(|| format!("no peer in a room you host matches {peer}"))?;
+            .resolve(peer, None, |r, _| r.role == Role::Host)
+            .with_context(|| format!("no single peer in a room you host matches {peer}"))?;
         st.remove_member(&room_id, &transport, Frame::Kicked, "removed");
         Ok(())
     }
@@ -1061,97 +1233,115 @@ impl Session {
         Ok(())
     }
 
-    pub async fn leave(&self, room: &str) -> Result<()> {
-        let mut st = self.state();
-        let id = st.find_room(room)?;
-        st.end_room(&id);
-        Ok(())
+    pub async fn leave(&self, room: &str) -> Result<Role> {
+        let (role, relay) = {
+            let mut st = self.state();
+            let id = st.find_room(room)?;
+            let room = st.rooms.get(&id).context("the room is gone")?;
+            let found = (room.role, room.relay.clone());
+            st.end_room(&id);
+            found
+        };
+        self.release_relay(relay).await;
+        Ok(role)
     }
 
     pub async fn send(
         &self,
         to: &str,
+        room: Option<&str>,
         kind: MsgKind,
         body: String,
         links: Vec<Link>,
         reply_to: Option<String>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<String> {
         let mut st = self.state();
-        let targets: Vec<(String, Option<String>)> = if to == "all" {
-            st.rooms
-                .values()
-                .filter(|r| r.joined)
-                .map(|r| (r.id.clone(), None))
-                .collect()
+        let (room_id, target) = if to == "all" {
+            ensure!(
+                kind == MsgKind::HeadsUp,
+                "to=\"all\" is only for a heads_up; address one peer"
+            );
+            let rooms: Vec<String> = match room {
+                Some(r) => vec![st.find_room(r)?],
+                None => st.rooms.keys().cloned().collect(),
+            };
+            let rooms: Vec<String> = rooms
+                .into_iter()
+                .filter(|id| st.rooms.get(id).is_some_and(|r| r.joined))
+                .collect();
+            match rooms.as_slice() {
+                [one] => (one.clone(), None),
+                [] => bail!("you are not in any room yet"),
+                _ => bail!("you are in several rooms; name the room to send to all"),
+            }
         } else {
             let (room, transport) =
-                st.resolve(to, |r, m| r.joined && m.status == PeerStatus::Active)?;
-            vec![(room, Some(transport))]
+                st.resolve(to, room, |r, m| r.joined && m.status == PeerStatus::Active)?;
+            (room, Some(transport))
         };
-        ensure!(!targets.is_empty(), "you are not in any room yet");
-        let key = |room_id: &str, target: &Option<String>| {
-            target.clone().unwrap_or_else(|| format!("all@{room_id}"))
-        };
-        for (room_id, target) in &targets {
-            if !st.rate_ok(&key(room_id.as_str(), target)) {
-                return Err(rate_error(target.as_deref().map(short).unwrap_or("all")));
-            }
+        let key = target.clone().unwrap_or_else(|| format!("all@{room_id}"));
+        if !st.rate_ok(&key, RATE_LIMIT) {
+            return Err(rate_error(target.as_deref().map(short).unwrap_or("all")));
         }
-        let mut ids = Vec::new();
-        for (room_id, target) in targets {
-            let Some(room) = st.rooms.get(&room_id) else {
-                continue;
-            };
-            let mut id = random_token();
-            id.truncate(12);
-            let msg = Msg {
-                id: id.clone(),
-                room: room.name.clone(),
-                from: label(&self.self_peer(&room.card)),
-                to: target.clone(),
-                kind,
-                body: body.clone(),
-                links: links.clone(),
-                reply_to: reply_to.clone(),
-            };
-            validate_msg(&msg)?;
-            let frame = Frame::Msg(msg.clone());
-            match (room.role, &target) {
-                (Role::Host, Some(t)) => {
-                    if let Some(link) = room.members.get(t).and_then(|m| m.link.as_ref()) {
-                        let _ = link.tx.send(frame);
-                    }
-                }
-                (Role::Host, None) => broadcast(room, &frame, None),
-                (Role::Member, _) => {
-                    if let Some(link) = &room.uplink {
-                        let _ = link.tx.send(frame);
-                    }
+        let room = st.rooms.get(&room_id).context("the room is gone")?;
+        let mut id = random_token();
+        id.truncate(12);
+        let msg = Msg {
+            id: id.clone(),
+            room: room.name.clone(),
+            from: label(&self.self_peer(&room.card)),
+            to: target.clone(),
+            kind,
+            body,
+            links,
+            reply_to,
+        };
+        validate_msg(&msg)?;
+        let frame = Frame::Msg(msg.clone());
+        match (room.role, &target) {
+            (Role::Host, Some(t)) => {
+                if let Some(link) = room.members.get(t).and_then(|m| m.link.as_ref()) {
+                    link.send(frame);
                 }
             }
-            let to_label = target
-                .as_ref()
-                .and_then(|t| room.members.get(t))
-                .map(|m| label(&m.peer))
-                .unwrap_or_else(|| "all".to_string());
-            let name = room.name.clone();
-            st.record_sent(&key(room_id.as_str(), &target));
-            st.log(
-                Some(&name),
-                format!("you -> {to_label}: {kind:?}"),
-                Some(msg),
-            );
-            ids.push(id);
+            (Role::Host, None) => broadcast(room, &frame, None),
+            (Role::Member, _) => {
+                if let Some(link) = &room.uplink {
+                    link.send(frame);
+                }
+            }
         }
-        Ok(ids)
+        let to_label = target
+            .as_ref()
+            .and_then(|t| room.members.get(t))
+            .map(|m| label(&m.peer))
+            .unwrap_or_else(|| "all".to_string());
+        let name = room.name.clone();
+        st.record_sent(&key);
+        st.log(
+            Some(&name),
+            format!("you -> {to_label}: {}", kind.as_str()),
+            Some(msg),
+        );
+        Ok(id)
     }
 
-    pub fn inbox(&self) -> Vec<Msg> {
-        self.state().unread.drain(..).collect()
-    }
-
-    pub fn peek_unread(&self) -> Vec<Msg> {
-        self.state().unread.iter().cloned().collect()
+    pub fn inbox(&self, max: usize, max_bytes: usize) -> Vec<Msg> {
+        let mut st = self.state();
+        let mut bytes = 0;
+        let mut take = 0;
+        for m in &st.unread {
+            bytes += m.body.len()
+                + m.links
+                    .iter()
+                    .map(|l| l.url.len() + l.title.as_ref().map_or(0, String::len))
+                    .sum::<usize>();
+            if take == max || (take > 0 && bytes > max_bytes) {
+                break;
+            }
+            take += 1;
+        }
+        st.unread.drain(..take).collect()
     }
 
     pub fn peers(&self) -> Overview {
@@ -1185,6 +1375,7 @@ impl Session {
                     id: room.id.clone(),
                     name: room.name.clone(),
                     role: room.role,
+                    joined: room.joined,
                     peers,
                 }
             })
@@ -1201,6 +1392,7 @@ impl Session {
     }
 
     pub async fn update_card(&self, card: Card) -> Result<()> {
+        card.validate()?;
         let peer = self.self_peer(&card);
         let mut st = self.state();
         for room in st.rooms.values_mut() {
@@ -1210,7 +1402,7 @@ impl Session {
                 Role::Host => broadcast(room, &frame, None),
                 Role::Member => {
                     if let Some(link) = &room.uplink {
-                        let _ = link.tx.send(frame);
+                        link.send(frame);
                     }
                 }
             }
@@ -1220,6 +1412,7 @@ impl Session {
     }
 
     pub async fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
         let conns = {
             let mut st = self.state();
             let ids: Vec<String> = st.rooms.keys().cloned().collect();
@@ -1243,5 +1436,164 @@ impl Session {
             .filter(|e| since.is_none_or(|s| e.seq > s))
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(name: &str) -> Peer {
+        Peer {
+            identity: SecretKey::generate().public().to_string(),
+            transport: random_token(),
+            card: Card {
+                name: name.into(),
+                ..Card::default()
+            },
+        }
+    }
+
+    fn room(id: &str, role: Role, peers: &[&Peer]) -> Room {
+        Room {
+            id: id.into(),
+            name: id.into(),
+            role,
+            card: Card::default(),
+            joined: true,
+            invites: vec![],
+            members: peers
+                .iter()
+                .map(|p| {
+                    let m = Member {
+                        peer: (*p).clone(),
+                        status: PeerStatus::Active,
+                        link: None,
+                    };
+                    (p.transport.clone(), m)
+                })
+                .collect(),
+            uplink: None,
+            relay: None,
+            flood_logged: false,
+        }
+    }
+
+    async fn session() -> Arc<Session> {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let home = std::env::temp_dir().join(format!("agent-p2p-unit-{}", &random_token()[..12]));
+        Session::start_with(home, endpoint).unwrap()
+    }
+
+    fn msg(to: Option<&str>) -> Msg {
+        Msg {
+            id: "m".into(),
+            room: String::new(),
+            from: String::new(),
+            to: to.map(str::to_string),
+            kind: MsgKind::HeadsUp,
+            body: "x".into(),
+            links: vec![],
+            reply_to: None,
+        }
+    }
+
+    #[test]
+    fn resolve_prefers_full_transport_and_reports_ambiguity() {
+        let alice = peer("alice");
+        let mut evil = peer("x");
+        evil.card.name = alice.transport.clone();
+        let mut st = State::default();
+        st.rooms
+            .insert("r1".into(), room("r1", Role::Host, &[&alice, &evil]));
+        let any = |_: &Room, _: &Member| true;
+        let hit = st.resolve(&alice.transport, None, any).unwrap();
+        assert_eq!(hit.1, alice.transport);
+        assert_eq!(
+            st.resolve(&label(&alice), None, any).unwrap().1,
+            alice.transport
+        );
+        assert_eq!(st.resolve("alice", None, any).unwrap().1, alice.transport);
+
+        let twin = peer("alice");
+        st.rooms
+            .insert("r2".into(), room("r2", Role::Host, &[&twin, &alice]));
+        let err = st.resolve("alice", None, any).unwrap_err().to_string();
+        assert!(
+            err.contains(&twin.transport) && err.contains(&alice.transport),
+            "{err}"
+        );
+        assert!(st.resolve(&alice.transport, None, any).is_err());
+        assert_eq!(
+            st.resolve(&alice.transport, Some("r2"), any).unwrap().0,
+            "r2"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_targets_do_not_grow_the_rate_map() {
+        let s = session().await;
+        let sender = peer("sender");
+        s.state()
+            .rooms
+            .insert("r".into(), room("r", Role::Host, &[&sender]));
+        for _ in 0..50 {
+            let to = random_token();
+            s.host_forward("r", &sender.transport, msg(Some(&to)));
+        }
+        assert!(s.state().sent.is_empty());
+        s.host_forward("r", &sender.transport, msg(None));
+        assert_eq!(s.state().sent.len(), 1);
+        s.state()
+            .remove_member("r", &sender.transport, Frame::Kicked, "removed");
+        assert!(s.state().sent.is_empty());
+        s.stop().await;
+    }
+
+    #[tokio::test]
+    async fn card_updates_are_rate_limited_and_capped() {
+        let s = session().await;
+        let sender = peer("sender");
+        s.state()
+            .rooms
+            .insert("r".into(), room("r", Role::Host, &[&sender]));
+        let big = Card {
+            name: "n".repeat(1000),
+            ..Card::default()
+        };
+        for _ in 0..RATE_LIMIT + 5 {
+            s.host_card_update("r", &sender.transport, big.clone());
+        }
+        let updates = s
+            .log(None)
+            .iter()
+            .filter(|e| e.text.contains("updated their card"))
+            .count();
+        assert_eq!(updates, RATE_LIMIT);
+        let name_len = s.state().rooms["r"].members[&sender.transport]
+            .peer
+            .card
+            .name
+            .len();
+        assert_eq!(name_len, crate::proto::MAX_CARD_FIELD);
+        s.stop().await;
+    }
+
+    #[tokio::test]
+    async fn inbox_caps_count_and_bytes() {
+        let s = session().await;
+        for _ in 0..30 {
+            s.state().deliver(msg(None));
+        }
+        assert_eq!(s.inbox(20, usize::MAX).len(), 20);
+        assert_eq!(s.inbox(20, 3).len(), 3);
+        assert_eq!(s.inbox(20, 0).len(), 1);
+        assert_eq!(s.inbox(usize::MAX, usize::MAX).len(), 6);
+        s.stop().await;
     }
 }

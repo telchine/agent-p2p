@@ -1,7 +1,8 @@
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use data_encoding::HEXLOWER;
@@ -32,24 +33,40 @@ pub fn private_dir(dir: &Path) -> Result<()> {
 
 pub fn load_or_create(home: &Path) -> Result<SecretKey> {
     let path = home.join("identity");
-    match fs::read_to_string(&path) {
-        Ok(text) => text
-            .trim()
-            .parse()
-            .with_context(|| format!("{} is damaged", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let key = SecretKey::generate();
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .with_context(|| format!("creating {}", path.display()))?;
-            writeln!(file, "{}", HEXLOWER.encode(&key.to_bytes()))?;
-            Ok(key)
+    for _ in 0..20 {
+        match fs::read_to_string(&path) {
+            Ok(text) if text.trim().is_empty() => {}
+            Ok(text) => {
+                return text
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("{} is damaged", path.display()));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let key = SecretKey::generate();
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                {
+                    Ok(mut file) => {
+                        file.write_all(
+                            format!("{}\n", HEXLOWER.encode(&key.to_bytes())).as_bytes(),
+                        )?;
+                        return Ok(key);
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("creating {}", path.display()));
+                    }
+                }
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        std::thread::sleep(Duration::from_millis(50));
     }
+    bail!("{} stayed empty; delete it and retry", path.display())
 }
 
 fn binding_message(card: &Card, transport_id: &str) -> Result<Vec<u8>> {
@@ -101,7 +118,7 @@ fn known_path(home: &Path) -> PathBuf {
 pub fn load_known(home: &Path) -> Result<Vec<KnownPeer>> {
     let text = match fs::read_to_string(known_path(home)) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e.into()),
     };
     Ok(text
@@ -129,7 +146,11 @@ fn save_known(home: &Path, known: &[KnownPeer]) -> Result<()> {
             None => format!("{}\n", k.identity),
         })
         .collect();
-    let tmp = home.join("known.tmp");
+    let tmp = home.join(format!(
+        "known.{}.{}.tmp",
+        std::process::id(),
+        &crate::proto::random_token()[..8]
+    ));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -194,6 +215,24 @@ mod tests {
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&home), 0o700);
         assert_eq!(mode(&home.join("identity")), 0o600);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn identity_waits_for_a_file_being_written() {
+        let home = temp_home();
+        fs::write(home.join("identity"), "").unwrap();
+        let writer = {
+            let home = home.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                let key = SecretKey::generate();
+                fs::write(home.join("identity"), HEXLOWER.encode(&key.to_bytes())).unwrap();
+                key.public()
+            })
+        };
+        let loaded = load_or_create(&home).unwrap();
+        assert_eq!(loaded.public(), writer.join().unwrap());
         fs::remove_dir_all(home).unwrap();
     }
 

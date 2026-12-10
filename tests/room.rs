@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use agent_p2p::identity;
 use agent_p2p::proto::{
-    ALPN, Card, Frame, Link, Msg, MsgKind, Ticket, random_token, read_frame, write_frame,
+    ALPN, Card, Frame, Link, Msg, MsgKind, Peer, Ticket, now_secs, random_token, read_frame,
+    write_frame,
 };
-use agent_p2p::session::{JoinState, PeerStatus, RATE_LIMIT, Role, Session};
+use agent_p2p::session::{INBOUND_LIMIT, JoinState, PeerStatus, RATE_LIMIT, Role, Session};
 use iroh::endpoint::presets;
-use iroh::{Endpoint, SecretKey};
+use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
 
 async fn endpoint() -> Endpoint {
     Endpoint::builder(presets::Minimal)
@@ -53,16 +54,24 @@ fn status_of(s: &Session, name: &str) -> Option<PeerStatus> {
         .map(|p| p.status)
 }
 
+fn delivered(s: &Session) -> Vec<Msg> {
+    s.log(None)
+        .into_iter()
+        .filter(|e| e.text.contains(" -> you: "))
+        .filter_map(|e| e.msg)
+        .collect()
+}
+
 fn unread(s: &Session, body: &str) -> Option<Msg> {
-    s.peek_unread().into_iter().find(|m| m.body == body)
+    delivered(s).into_iter().find(|m| m.body == body)
 }
 
 fn logged(s: &Session, text: &str) -> bool {
     s.log(None).iter().any(|e| e.text.contains(text))
 }
 
-async fn say(s: &Session, to: &str, kind: MsgKind, body: &str) -> anyhow::Result<Vec<String>> {
-    s.send(to, kind, body.into(), vec![], None).await
+async fn say(s: &Session, to: &str, kind: MsgKind, body: &str) -> anyhow::Result<String> {
+    s.send(to, None, kind, body.into(), vec![], None).await
 }
 
 fn forged(body: &str, url: &str) -> Frame {
@@ -141,9 +150,16 @@ async fn room_lifecycle() {
     assert_eq!(q1.to.as_deref(), Some(bob.peers().transport.as_str()));
     assert!(unread(&host, "q1").is_none());
 
-    bob.send("host", MsgKind::Answer, "a1".into(), vec![], Some(q1.id))
-        .await
-        .unwrap();
+    bob.send(
+        "host",
+        None,
+        MsgKind::Answer,
+        "a1".into(),
+        vec![],
+        Some(q1.id),
+    )
+    .await
+    .unwrap();
     until("host gets a1", || unread(&host, "a1").is_some()).await;
     assert!(unread(&host, "a1").unwrap().from.starts_with("bob ("));
     assert!(
@@ -162,8 +178,9 @@ async fn room_lifecycle() {
     })
     .await;
     assert!(unread(&bob, "hi all").is_none());
-    assert!(!bob.inbox().is_empty());
-    assert!(bob.peek_unread().is_empty());
+    assert!(!bob.inbox(usize::MAX, usize::MAX).is_empty());
+    assert!(bob.inbox(usize::MAX, usize::MAX).is_empty());
+    assert!(say(&bob, "all", MsgKind::Question, "q all").await.is_err());
 
     let ticket = Ticket::from_link(&host.invite("demo").await.unwrap()).unwrap();
     let raw = endpoint().await;
@@ -279,4 +296,69 @@ async fn room_lifecycle() {
     for home in [host_home, alice_home, bob_home] {
         let _ = std::fs::remove_dir_all(home);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joiner_drops_early_and_flooding_messages() {
+    let (alice, home) = node().await;
+    let fake = endpoint().await;
+    let addr = EndpointAddr::from_parts(
+        fake.id(),
+        fake.bound_sockets().into_iter().map(TransportAddr::Ip),
+    );
+    let link = Ticket {
+        host: addr,
+        room: random_token(),
+        secret: random_token(),
+        expires: now_secs() + 60,
+        relay: None,
+        relay_token: None,
+    }
+    .to_link()
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let conn = fake.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let hello = read_frame(&mut recv).await.unwrap();
+        assert!(matches!(hello, Some(Frame::Hello { .. })));
+        let welcome = Frame::Welcome {
+            room_name: "fake".into(),
+            members: vec![],
+        };
+        let mut frames = vec![Frame::Pending, forged("early", "https://e.x"), welcome];
+        frames.extend((0..=INBOUND_LIMIT).map(|i| forged(&format!("f{i}"), "https://e.x")));
+        frames.push(Frame::Joined {
+            peer: Peer {
+                identity: String::new(),
+                transport: "marker".into(),
+                card: card("marker"),
+            },
+        });
+        for frame in &frames {
+            write_frame(&mut send, frame).await.unwrap();
+        }
+        conn.closed().await;
+        fake.close().await;
+    });
+    assert_eq!(
+        alice.join(&link, card("alice")).await.unwrap(),
+        JoinState::Pending
+    );
+    until("the flood is read", || {
+        status_of(&alice, "marker").is_some()
+    })
+    .await;
+    let got = delivered(&alice);
+    assert_eq!(got.len(), INBOUND_LIMIT);
+    assert!(got.iter().all(|m| m.body != "early"));
+    assert_eq!(got[0].body, "f0");
+    let floods = alice
+        .log(None)
+        .iter()
+        .filter(|e| e.text.contains("too many messages"))
+        .count();
+    assert_eq!(floods, 1);
+    alice.stop().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    let _ = std::fs::remove_dir_all(home);
 }

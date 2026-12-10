@@ -12,51 +12,65 @@ pub enum Agent {
     Codex,
 }
 
+const HOOKS: &str = r#"{
+  "hooks": {
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": HOOK }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": HOOK }] }
+    ]
+  }
+}"#;
+
 const CLAUDE: &str = r#"1. Add the MCP server for all your projects:
 
-   claude mcp add --scope user agent-p2p -- agent-p2p mcp
+   claude mcp add --scope user agent-p2p -- EXE mcp
 
 2. Deliver peer messages between steps. Merge this into ~/.claude/settings.json
    (keep any hooks you already have):
 
-{
-  "hooks": {
-    "PostToolUse": [
-      { "matcher": "*", "hooks": [{ "type": "command", "command": "agent-p2p hook" }] }
-    ],
-    "UserPromptSubmit": [
-      { "hooks": [{ "type": "command", "command": "agent-p2p hook" }] }
-    ]
-  }
-}
+HOOKS
 
 Using your own relay? Append the flags to the server command:
 
-   claude mcp add --scope user agent-p2p -- agent-p2p mcp --relay https://relay.example.com --relay-token <token>
+   claude mcp add --scope user agent-p2p -- EXE mcp --relay https://relay.example.com --relay-token <token>
 "#;
 
-const CODEX: &str = r#"Add this to ~/.codex/config.toml:
+const CODEX: &str = r#"1. Add this to ~/.codex/config.toml:
 
 [mcp_servers.agent-p2p]
-command = "agent-p2p"
+command = EXE_QUOTED
 args = ["mcp"]
 
-Codex has no hook, so the agent checks p2p_inbox itself.
+2. Deliver peer messages between steps. Merge this into ~/.codex/hooks.json
+   (keep any hooks you already have), then trust it in Codex with /hooks:
+
+HOOKS
 
 Using your own relay? Use:
 
 args = ["mcp", "--relay", "https://relay.example.com", "--relay-token", "<token>"]
 "#;
 
+fn steps(template: &str, exe: &str) -> Result<String> {
+    let hook = serde_json::to_string(&format!("{exe} hook"))?;
+    Ok(template
+        .replace("HOOKS", &HOOKS.replace("HOOK", &hook))
+        .replace("EXE_QUOTED", &serde_json::to_string(exe)?)
+        .replace("EXE", exe))
+}
+
 pub fn run(agent: Agent) -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
-    let (skills, steps) = match agent {
+    let exe = std::env::current_exe()?.display().to_string();
+    let (skills, template) = match agent {
         Agent::Claude => (home.join(".claude/skills"), CLAUDE),
         Agent::Codex => (home.join(".agents/skills"), CODEX),
     };
     let path = write_skill(&skills)?;
     println!("Wrote the agent-p2p skill to {}\n", path.display());
-    print!("{steps}");
+    print!("{}", steps(template, &exe)?);
     Ok(())
 }
 
@@ -82,5 +96,17 @@ mod tests {
         assert!(text.contains("agent-p2p://join/"));
         write_skill(&dir).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn steps_use_the_binary_path() {
+        for template in [CLAUDE, CODEX] {
+            let out = steps(template, "/opt/bin/agent-p2p").unwrap();
+            assert!(
+                out.contains(r#""command": "/opt/bin/agent-p2p hook""#),
+                "{out}"
+            );
+            assert!(!out.contains("HOOK") && !out.contains("EXE"), "{out}");
+        }
     }
 }
