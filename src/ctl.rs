@@ -1,9 +1,16 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
 
+use crate::identity;
 use crate::proto::Msg;
 use crate::session::{LogEntry, Overview, Session};
 
@@ -40,16 +47,123 @@ pub fn socket_path(home: &Path, session: &str) -> PathBuf {
     run_dir(home).join(format!("{session}.sock"))
 }
 
-pub async fn serve(_session: Arc<Session>) -> Result<()> {
-    todo!()
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
-pub async fn list_sessions(_home: &Path) -> Result<Vec<PathBuf>> {
-    todo!()
+pub async fn serve(session: Arc<Session>) -> Result<()> {
+    let path = session.socket_path().to_path_buf();
+    if let Some(dir) = path.parent() {
+        identity::private_dir(dir)?;
+    }
+    let listener =
+        UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
+    let _remove = RemoveOnDrop(path.clone());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let stopped = Arc::new(Notify::new());
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let session = session.clone();
+                let stopped = stopped.clone();
+                tokio::spawn(serve_conn(stream, move |req| {
+                    let session = session.clone();
+                    let stopped = stopped.clone();
+                    async move { handle(&session, req, &stopped).await }
+                }));
+            }
+            _ = stopped.notified() => return Ok(()),
+        }
+    }
 }
 
-pub async fn call(_path: &Path, _req: &Request) -> Result<Response> {
-    todo!()
+async fn handle(session: &Session, req: Request, stopped: &Notify) -> Response {
+    let done = |r: Result<()>| match r {
+        Ok(()) => Response::Ok,
+        Err(e) => Response::Error(format!("{e:#}")),
+    };
+    match req {
+        Request::Overview => Response::Overview(session.peers()),
+        Request::Log { since } => Response::Log(session.log(since)),
+        Request::Unread => Response::Unread(session.inbox()),
+        Request::Invite { room } => match session.invite(&room).await {
+            Ok(link) => Response::Link(link),
+            Err(e) => Response::Error(format!("{e:#}")),
+        },
+        Request::Approve { peer, remember } => done(session.approve(&peer, remember).await),
+        Request::Reject { peer } => done(session.reject(&peer).await),
+        Request::Kick { peer } => done(session.kick(&peer).await),
+        Request::Close { room } => done(session.close(&room).await),
+        Request::Stop => {
+            session.stop().await;
+            stopped.notify_one();
+            Response::Ok
+        }
+    }
+}
+
+async fn serve_conn<F, Fut>(stream: UnixStream, handler: F) -> Result<()>
+where
+    F: Fn(Request) -> Fut,
+    Fut: Future<Output = Response>,
+{
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    while let Some(line) = lines.next_line().await? {
+        let resp = match serde_json::from_str::<Request>(&line) {
+            Ok(req) => handler(req).await,
+            Err(e) => Response::Error(format!("bad request: {e}")),
+        };
+        let mut out = serde_json::to_vec(&resp)?;
+        out.push(b'\n');
+        write.write_all(&out).await?;
+    }
+    Ok(())
+}
+
+pub async fn list_sessions(home: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(run_dir(home)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let mut live = vec![];
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "sock") {
+            continue;
+        }
+        match UnixStream::connect(&path).await {
+            Ok(_) => live.push(path),
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+                let _ = fs::remove_file(&path);
+            }
+            Err(_) => {}
+        }
+    }
+    live.sort();
+    Ok(live)
+}
+
+pub async fn call(path: &Path, req: &Request) -> Result<Response> {
+    let stream = UnixStream::connect(path)
+        .await
+        .with_context(|| format!("connecting to {}", path.display()))?;
+    let (read, mut write) = stream.into_split();
+    let mut line = serde_json::to_vec(req)?;
+    line.push(b'\n');
+    write.write_all(&line).await?;
+    let reply = BufReader::new(read)
+        .lines()
+        .next_line()
+        .await?
+        .context("the session closed the connection")?;
+    serde_json::from_str(&reply).context("bad response from the session")
 }
 
 #[cfg(test)]
@@ -70,5 +184,37 @@ mod tests {
             serde_json::to_string(&Response::Error("x".into())).unwrap(),
             r#"{"error":"x"}"#
         );
+    }
+
+    #[tokio::test]
+    async fn call_round_trip_and_stale_sockets() {
+        let home = std::env::temp_dir().join(&crate::proto::random_token()[..12]);
+        identity::private_dir(&run_dir(&home)).unwrap();
+        let stale = socket_path(&home, "stale");
+        drop(UnixListener::bind(&stale).unwrap());
+        let live = socket_path(&home, "live");
+        let listener = UnixListener::bind(&live).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve_conn(stream, |req| async move {
+                    match req {
+                        Request::Invite { room } => Response::Link(room),
+                        _ => Response::Ok,
+                    }
+                }));
+            }
+        });
+
+        assert_eq!(list_sessions(&home).await.unwrap(), vec![live.clone()]);
+        assert!(!stale.exists());
+        let reply = call(&live, &Request::Invite { room: "r1".into() })
+            .await
+            .unwrap();
+        assert!(matches!(reply, Response::Link(link) if link == "r1"));
+        assert!(matches!(
+            call(&live, &Request::Stop).await.unwrap(),
+            Response::Ok
+        ));
+        fs::remove_dir_all(home).unwrap();
     }
 }
