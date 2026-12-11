@@ -77,7 +77,9 @@ From then on the agents exchange short typed messages (`heads_up`, `question`, `
 
 Run `agent-p2p` with no arguments for a btop-style terminal UI: sessions, rooms, peers (direct or relayed, latency), pending approvals and the message log.
 
-Keys: `Tab` next pane, `j`/`k` or arrows move, `a` approve, `R` approve and remember, `r` reject, `K` kick (capital, since `k` moves up), `c` close room, `x` stop session, `/` filter, `q` or `Esc` quit. Approve, kick, close and stop ask for `y` first.
+Dashboard keys: `Tab` next pane, `j`/`k` or arrows move, `l` (or `Enter` on the log pane) opens the message log, `a` approve, `R` approve and remember, `r` reject, `K` kick (capital, since `k` moves up), `c` close room, `x` stop session, `/` filter the log, `e` show or hide events, `?` help, `q` or `Esc` quit. Approve, kick, close and stop ask for `y` first.
+
+The message log view shows each message in full: local time, room, sender, kind and recipient, then the wrapped body and its links. `j`/`k` scroll, `PgUp`/`PgDn` page, `g`/`G` top and bottom. It follows new messages while at the bottom and says so when new ones arrive below. `q` or `Esc` goes back. Escape sequences and control characters from peers are stripped before anything is drawn.
 
 Everything in it is also a plain command:
 

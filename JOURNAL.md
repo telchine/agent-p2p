@@ -2,6 +2,26 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-11: TUI message log, help and responsive footer
+
+Done:
+- Full-screen message log (`l`, or `Enter` on the new log pane): local HH:MM, room, card name, coloured kind, recipient, then the body wrapped with its paragraphs and links on their own lines. Scrolls with `j`/`k`, `PgUp`/`PgDn`, `g`/`G`; follows the newest while at the bottom, shows "new messages below" when not.
+- The dashboard log uses the same wrapped blocks. Top panes are sized to their rows (at most a third of the height) and the log gets the rest; an empty pending pane is a one-line strip.
+- Senders show the card name; the identity prefix only when two labels share a name. Events are one dim line each; `e` hides them.
+- Footer hints wrap onto as many lines as they need and sit in the last rows of the frame; when the full set needs more than two lines a short set with `? help` is shown. `?` opens a scrollable key list.
+- Peer text is stripped of ESC sequences (CSI, OSC, DCS and friends), C1 CSI and control characters except newline, and every drawn cell holding a control character is blanked after each frame. Literal `\e[` text shows as text.
+
+Decided:
+- `jiff` (already built via rmcp, no new crates on unix) for local time; std has no time zones.
+- ratatui's `unstable-rendered-line-info` for `Paragraph::line_count`, so scroll math uses ratatui's own wrapping. Each message is its own paragraph, so no `u16` scroll limit on a long log.
+
+Verified:
+- TestBackend renders at 175x60, 120x40, 80x24, 50x15, 40x12 and smaller; tests keep the footer, wrapping, escape stripping and no-panic checks. The real binary started and quit cleanly in a 50x15 pty.
+
+Open:
+- Every frame rewraps the whole visible log (up to 2000 entries). Cache per width if it ever shows.
+- The half-visible footer on a tall screen is most likely the terminal window not being a whole number of cells high; the frame always ends with the footer. Not reproduced.
+
 ## 2026-12-11: Idle wake and desktop notifications
 
 Done:

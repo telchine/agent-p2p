@@ -1,15 +1,18 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Paragraph, Row, Table, TableState};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Clear, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::cli::{NO_SESSIONS, clock};
+use crate::cli::NO_SESSIONS;
 use crate::ctl::{self, Request, Response};
 use crate::identity;
 use crate::session::{LogEntry, Overview, PeerStatus, PeerView, Role, RoomView, label, short};
@@ -17,7 +20,86 @@ use crate::session::{LogEntry, Overview, PeerStatus, PeerView, Role, RoomView, l
 const TICK: Duration = Duration::from_secs(1);
 const STATUS_FOR: Duration = Duration::from_secs(4);
 const LOG_CAP: usize = 2000;
-const KEYS: &str = "Tab pane  j/k move  a approve  R approve+remember  r reject  K kick  c close room  x stop session  / filter  q/Esc quit";
+
+type Hint = (&'static str, &'static str);
+
+const DASH_KEYS: &[Hint] = &[
+    ("Tab", "pane"),
+    ("j/k", "move"),
+    ("l", "log"),
+    ("a", "approve"),
+    ("R", "approve+remember"),
+    ("r", "reject"),
+    ("K", "kick"),
+    ("c", "close room"),
+    ("x", "stop session"),
+    ("/", "filter"),
+    ("?", "help"),
+    ("q", "quit"),
+];
+const DASH_SHORT: &[Hint] = &[
+    ("Tab", "pane"),
+    ("j/k", "move"),
+    ("l", "log"),
+    ("a", "approve"),
+    ("?", "help"),
+    ("q", "quit"),
+];
+const LOG_KEYS: &[Hint] = &[
+    ("j/k", "scroll"),
+    ("PgUp/PgDn", "page"),
+    ("g/G", "top/bottom"),
+    ("/", "filter"),
+    ("e", "events"),
+    ("?", "help"),
+    ("q", "back"),
+];
+const LOG_SHORT: &[Hint] = &[
+    ("j/k", "scroll"),
+    ("G", "bottom"),
+    ("?", "help"),
+    ("q", "back"),
+];
+const HELP_KEYS: &[Hint] = &[("j/k", "scroll"), ("q", "close")];
+
+const HELP: &[(&str, &[Hint])] = &[
+    (
+        "Dashboard",
+        &[
+            ("Tab Shift-Tab", "next / previous pane"),
+            ("j k Up Down", "move in the pane"),
+            ("l, Enter on log", "open the message log"),
+            ("a", "approve the pending peer"),
+            ("R", "approve and remember"),
+            ("r", "reject"),
+            ("K", "kick the peer"),
+            ("c", "close the room"),
+            ("x", "stop the session"),
+            ("/", "filter the log"),
+            ("e", "show or hide events"),
+            ("q Esc", "quit"),
+        ],
+    ),
+    (
+        "Message log",
+        &[
+            ("j k Up Down", "scroll a line"),
+            ("PgUp PgDn Space", "scroll a page"),
+            ("g Home", "top"),
+            ("G End", "bottom, follow new messages"),
+            ("/", "filter"),
+            ("e", "show or hide events"),
+            ("q Esc", "back to the dashboard"),
+        ],
+    ),
+    (
+        "Everywhere",
+        &[
+            ("?", "this help (q, Esc or ? closes)"),
+            ("y", "confirm when asked"),
+        ],
+    ),
+];
 
 pub async fn run() -> Result<()> {
     let mut app = App::new(identity::home()?);
@@ -60,9 +142,22 @@ enum Pane {
     Rooms,
     Peers,
     Pending,
+    Log,
 }
 
-const PANES: [Pane; 4] = [Pane::Sessions, Pane::Rooms, Pane::Peers, Pane::Pending];
+const PANES: [Pane; 5] = [
+    Pane::Sessions,
+    Pane::Rooms,
+    Pane::Peers,
+    Pane::Pending,
+    Pane::Log,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Dashboard,
+    Log,
+}
 
 enum Mode {
     Normal,
@@ -81,10 +176,13 @@ struct Live {
 
 struct LogLine {
     at: u64,
+    time: String,
     room: String,
     from: String,
+    to: Option<String>,
     kind: &'static str,
     body: String,
+    links: Vec<String>,
 }
 
 struct App {
@@ -93,10 +191,18 @@ struct App {
     last_seq: HashMap<PathBuf, u64>,
     log: Vec<LogLine>,
     focus: Pane,
-    sel: [usize; 4],
+    sel: [usize; 5],
     mode: Mode,
     filter: String,
     status: Option<(String, Instant)>,
+    view: View,
+    help: bool,
+    hide_events: bool,
+    log_top: Option<usize>,
+    unseen: bool,
+    log_geom: Cell<(usize, usize)>,
+    help_top: u16,
+    help_max: Cell<u16>,
 }
 
 impl App {
@@ -107,10 +213,18 @@ impl App {
             last_seq: HashMap::new(),
             log: Vec::new(),
             focus: Pane::Sessions,
-            sel: [0; 4],
+            sel: [0; 5],
             mode: Mode::Normal,
             filter: String::new(),
             status: None,
+            view: View::Dashboard,
+            help: false,
+            hide_events: false,
+            log_top: None,
+            unseen: false,
+            log_geom: Cell::new((0, 0)),
+            help_top: 0,
+            help_max: Cell::new(0),
         }
     }
 
@@ -125,7 +239,7 @@ impl App {
         };
         self.last_seq.retain(|path, _| paths.contains(path));
         let mut sessions = Vec::new();
-        let mut added = false;
+        let mut added = Vec::new();
         for path in paths {
             let Ok(Response::Overview(ov)) = ctl::call(&path, &Request::Overview).await else {
                 continue;
@@ -138,26 +252,29 @@ impl App {
                     }
                     let seen = self.last_seq.entry(path.clone()).or_insert(entry.seq);
                     *seen = (*seen).max(entry.seq);
-                    self.log.push(log_line(&entry));
-                    added = true;
+                    added.push(entry);
                 }
             }
             sessions.push(Live { path, ov });
         }
         self.sessions = sessions;
-        if added {
-            self.log.sort_by_key(|line| line.at);
-            let excess = self.log.len().saturating_sub(LOG_CAP);
-            self.log.drain(..excess);
-        }
-        let lens = [
-            self.sessions.len(),
-            self.rooms().len(),
-            self.peers().len(),
-            self.pending().len(),
-        ];
+        self.add_log(&added);
+        let lens = PANES.map(|pane| self.pane_len(pane));
         for (sel, len) in self.sel.iter_mut().zip(lens) {
             *sel = (*sel).min(len.saturating_sub(1));
+        }
+    }
+
+    fn add_log(&mut self, entries: &[LogEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        self.log.extend(entries.iter().map(log_line));
+        self.log.sort_by_key(|line| line.at);
+        let excess = self.log.len().saturating_sub(LOG_CAP);
+        self.log.drain(..excess);
+        if self.log_top.is_some() {
+            self.unseen = true;
         }
     }
 
@@ -197,6 +314,7 @@ impl App {
             Pane::Rooms => self.rooms().len(),
             Pane::Peers => self.peers().len(),
             Pane::Pending => self.pending().len(),
+            Pane::Log => 0,
         }
     }
 
@@ -261,22 +379,88 @@ impl App {
                 }
                 false
             }
-            Mode::Normal => self.on_normal_key(key).await,
+            Mode::Normal if self.help => {
+                self.on_help_key(key);
+                false
+            }
+            Mode::Normal => match key.code {
+                KeyCode::Char('?') => {
+                    self.help = true;
+                    self.help_top = 0;
+                    false
+                }
+                KeyCode::Char('/') => {
+                    self.mode = Mode::Filter;
+                    false
+                }
+                KeyCode::Char('e') => {
+                    self.hide_events = !self.hide_events;
+                    false
+                }
+                _ if self.view == View::Log => {
+                    self.on_log_key(key);
+                    false
+                }
+                _ => self.on_dashboard_key(key).await,
+            },
         }
     }
 
-    async fn on_normal_key(&mut self, key: KeyEvent) -> bool {
+    fn on_help_key(&mut self, key: KeyEvent) {
+        let max = self.help_max.get();
+        match key.code {
+            KeyCode::Char('q' | '?') | KeyCode::Esc => self.help = false,
+            KeyCode::Down | KeyCode::Char('j') => self.help_top = (self.help_top + 1).min(max),
+            KeyCode::Up | KeyCode::Char('k') => self.help_top = self.help_top.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.help_top = max,
+            KeyCode::PageUp => self.help_top = 0,
+            _ => {}
+        }
+    }
+
+    fn on_log_key(&mut self, key: KeyEvent) {
+        let (total, height) = self.log_geom.get();
+        let max = total.saturating_sub(height);
+        let top = self.log_top.unwrap_or(max).min(max);
+        let page = height.saturating_sub(1).max(1);
+        let top = match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => {
+                self.view = View::Dashboard;
+                return;
+            }
+            KeyCode::Down | KeyCode::Char('j') => top + 1,
+            KeyCode::Up | KeyCode::Char('k') => top.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => top + page,
+            KeyCode::PageUp => top.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => max,
+            _ => return,
+        };
+        self.log_top = (top < max).then_some(top);
+        if self.log_top.is_none() {
+            self.unseen = false;
+        }
+    }
+
+    fn open_log(&mut self) {
+        self.view = View::Log;
+        self.log_top = None;
+        self.unseen = false;
+    }
+
+    async fn on_dashboard_key(&mut self, key: KeyEvent) -> bool {
         let pane = PANES.iter().position(|p| *p == self.focus).unwrap_or(0);
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return true,
             KeyCode::Tab => self.focus = PANES[(pane + 1) % PANES.len()],
             KeyCode::BackTab => self.focus = PANES[(pane + PANES.len() - 1) % PANES.len()],
+            KeyCode::Char('l') => self.open_log(),
+            KeyCode::Enter if self.focus == Pane::Log => self.open_log(),
             KeyCode::Down | KeyCode::Char('j') => {
                 let last = self.pane_len(self.focus).saturating_sub(1);
                 self.sel[pane] = (self.sel[pane] + 1).min(last);
             }
             KeyCode::Up | KeyCode::Char('k') => self.sel[pane] = self.sel[pane].saturating_sub(1),
-            KeyCode::Char('/') => self.mode = Mode::Filter,
             KeyCode::Char(c @ ('a' | 'R')) => match self.pending_target() {
                 Some((path, peer, name)) => {
                     let remember = c == 'R';
@@ -343,34 +527,214 @@ impl App {
     }
 
     fn draw(&self, frame: &mut Frame) {
-        let [header, body, log, footer] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Percentage(35),
-            Constraint::Length(1),
-        ])
-        .areas(frame.area());
-        self.draw_footer(frame, footer);
+        let area = frame.area();
+        let footer = self.footer(area.width);
+        let height = (footer.line_count(area.width) as u16).min(area.height);
+        let [main, bottom] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
+        frame.render_widget(footer, bottom);
+        match self.view {
+            View::Log => self.draw_log_view(frame, main),
+            View::Dashboard => self.draw_dashboard(frame, main),
+        }
+        if self.help {
+            self.draw_help(frame, main);
+        }
+        scrub(frame.buffer_mut());
+    }
+
+    fn footer(&self, width: u16) -> Paragraph<'static> {
+        let text = match &self.mode {
+            Mode::Confirm { question, .. } => Some((
+                format!(" {question} (y/n)"),
+                Style::new().fg(Color::Black).bg(Color::Yellow),
+            )),
+            Mode::Filter => Some((
+                format!(" filter: {}_  (Enter keep, Esc clear)", self.filter),
+                Style::new().fg(Color::Cyan),
+            )),
+            Mode::Normal => self
+                .status
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < STATUS_FOR)
+                .map(|(text, _)| (format!(" {text}"), Style::new().fg(Color::Yellow))),
+        };
+        if let Some((text, style)) = text {
+            return Paragraph::new(text).style(style).wrap(Wrap { trim: false });
+        }
+        let (full, compact) = match (self.help, self.view) {
+            (true, _) => (HELP_KEYS, HELP_KEYS),
+            (_, View::Log) => (LOG_KEYS, LOG_SHORT),
+            (_, View::Dashboard) => (DASH_KEYS, DASH_SHORT),
+        };
+        let mut lines = pack(full, width);
+        if lines.len() > 2 {
+            lines = pack(compact, width);
+        }
+        Paragraph::new(lines)
+    }
+
+    fn draw_dashboard(&self, frame: &mut Frame, area: Rect) {
         if self.sessions.is_empty() {
-            let hint = frame
-                .area()
-                .centered(Constraint::Percentage(100), Constraint::Length(1));
+            let hint = area.centered(Constraint::Percentage(100), Constraint::Length(1));
             frame.render_widget(Paragraph::new(NO_SESSIONS).centered(), hint);
             return;
         }
+        let rows = |n: usize| n.min(usize::from(u16::MAX)) as u16 + 3;
+        let sessions_h = rows(self.sessions.len());
+        let rooms_h = rows(self.rooms().len());
+        let peers_h = rows(self.peers().len());
+        let pending = self.pending().len();
+        let pending_h = if pending == 0 { 1 } else { rows(pending) };
+        let need = (sessions_h + rooms_h).max(peers_h + pending_h);
+        let rest = area.height.saturating_sub(1);
+        let top_h = need.min((rest / 3).max((rest / 2).min(8)));
+        let [header, top, log] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(top_h),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
         self.draw_header(frame, header);
         let [left, right] =
-            Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
-                .areas(body);
+            Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(top);
         let [sessions, rooms] =
-            Layout::vertical([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(left);
-        let [peers, pending] =
-            Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(right);
+            Layout::vertical([Constraint::Length(sessions_h), Constraint::Fill(1)]).areas(left);
+        let [peers, pending_area] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(pending_h)]).areas(right);
         self.draw_sessions(frame, sessions);
         self.draw_rooms(frame, rooms);
         self.draw_peers(frame, peers);
-        self.draw_pending(frame, pending);
-        self.draw_log(frame, log);
+        self.draw_pending(frame, pending_area);
+        let mut block = Block::bordered().title(self.log_title());
+        if self.focus == Pane::Log {
+            block = block.border_style(Style::new().fg(Color::Cyan));
+        }
+        frame.render_widget(&block, log);
+        self.render_log(frame, block.inner(log), None);
+    }
+
+    fn log_title(&self) -> String {
+        let mut title = " Message log ".to_string();
+        if !self.filter.is_empty() {
+            title.push_str(&format!(" filter: {} ", self.filter));
+        }
+        if self.hide_events {
+            title.push_str(" events hidden ");
+        }
+        title
+    }
+
+    fn draw_log_view(&self, frame: &mut Frame, area: Rect) {
+        let mut block = Block::bordered().title(self.log_title());
+        if self.log_top.is_some() {
+            let hint = if self.unseen {
+                " new messages below, G to follow "
+            } else {
+                " more below, G to follow "
+            };
+            block = block.title_bottom(Line::from(hint).right_aligned().fg(Color::Yellow));
+        }
+        frame.render_widget(&block, area);
+        let inner = block.inner(area);
+        let total = self.render_log(frame, inner, self.log_top);
+        self.log_geom.set((total, usize::from(inner.height)));
+    }
+
+    fn visible_log(&self) -> Vec<&LogLine> {
+        let needle = self.filter.to_lowercase();
+        self.log
+            .iter()
+            .filter(|line| !(self.hide_events && line.kind == "event"))
+            .filter(|line| {
+                needle.is_empty()
+                    || [&line.room, &line.from, line.kind, &line.body]
+                        .into_iter()
+                        .chain(line.links.iter().map(String::as_str))
+                        .any(|field| field.to_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
+    fn render_log(&self, frame: &mut Frame, area: Rect, top: Option<usize>) -> usize {
+        if area.width == 0 || area.height == 0 {
+            return 0;
+        }
+        let lines = self.visible_log();
+        let names = sender_names(&lines);
+        let peers: HashMap<&str, &str> = self
+            .rooms()
+            .into_iter()
+            .flat_map(|(_, room)| &room.peers)
+            .map(|peer| (peer.peer.transport.as_str(), peer.peer.card.name.as_str()))
+            .collect();
+        let blocks: Vec<(Paragraph, usize)> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let text = message_text(line, i > 0, &names, &peers);
+                let para = Paragraph::new(text).wrap(Wrap { trim: false });
+                let height = para.line_count(area.width);
+                (para, height)
+            })
+            .collect();
+        let total: usize = blocks.iter().map(|(_, h)| h).sum();
+        let view = usize::from(area.height);
+        let max = total.saturating_sub(view);
+        let top = top.unwrap_or(max).min(max);
+        let mut at = 0;
+        for (para, height) in blocks {
+            let start = at;
+            at += height;
+            if at <= top {
+                continue;
+            }
+            let row = start.saturating_sub(top);
+            if row >= view {
+                break;
+            }
+            let skip = top.saturating_sub(start);
+            let rect = Rect {
+                y: area.y + row as u16,
+                height: (height - skip).min(view - row) as u16,
+                ..area
+            };
+            frame.render_widget(para.scroll((skip as u16, 0)), rect);
+        }
+        total
+    }
+
+    fn draw_help(&self, frame: &mut Frame, area: Rect) {
+        let mut lines = Vec::new();
+        for (i, (title, keys)) in HELP.iter().enumerate() {
+            if i > 0 {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(*title).bold().fg(Color::Cyan));
+            for (key, what) in *keys {
+                lines.push(Line::from(vec![
+                    Span::from(format!("  {key:<16} ")).bold(),
+                    Span::from(*what),
+                ]));
+            }
+        }
+        let width = area.width.min(60);
+        let height = (lines.len() as u16 + 2).min(area.height);
+        let rect = area.centered(Constraint::Length(width), Constraint::Length(height));
+        let mut block = Block::bordered()
+            .title(" Keys ")
+            .border_style(Style::new().fg(Color::Cyan));
+        let inner = block.inner(rect);
+        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let total = para.line_count(inner.width) as u16;
+        let max = total.saturating_sub(inner.height);
+        self.help_max.set(max);
+        if self.help_top < max {
+            block = block.title_bottom(Line::from(" j for more ").right_aligned());
+        }
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block, rect);
+        frame.render_widget(para.scroll((self.help_top.min(max), 0)), inner);
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
@@ -390,26 +754,6 @@ impl App {
             unread
         );
         let style = Style::new().add_modifier(Modifier::BOLD);
-        frame.render_widget(Paragraph::new(text).style(style), area);
-    }
-
-    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        let (text, style) = match &self.mode {
-            Mode::Confirm { question, .. } => (
-                format!(" {question} (y/n)"),
-                Style::new().fg(Color::Black).bg(Color::Yellow),
-            ),
-            Mode::Filter => (
-                format!(" filter: {}_  (Enter keep, Esc clear)", self.filter),
-                Style::new().fg(Color::Cyan),
-            ),
-            Mode::Normal => match &self.status {
-                Some((text, at)) if at.elapsed() < STATUS_FOR => {
-                    (format!(" {text}"), Style::new().fg(Color::Yellow))
-                }
-                _ => (format!(" {KEYS}"), Style::new().fg(Color::DarkGray)),
-            },
-        };
         frame.render_widget(Paragraph::new(text).style(style), area);
     }
 
@@ -474,10 +818,10 @@ impl App {
                 let role = if room.joined {
                     room.role.as_str()
                 } else {
-                    "waiting for approval"
+                    "waiting"
                 };
                 Row::new([
-                    room.name.clone(),
+                    safe(&room.name),
                     role.to_string(),
                     room.peers.len().to_string(),
                     short(&live.ov.session).to_string(),
@@ -489,7 +833,7 @@ impl App {
             rows,
             [
                 Constraint::Min(10),
-                Constraint::Length(20),
+                Constraint::Length(8),
                 Constraint::Length(6),
                 Constraint::Length(12),
             ],
@@ -502,7 +846,7 @@ impl App {
     fn draw_peers(&self, frame: &mut Frame, area: Rect) {
         let selected = self.selected_room();
         let title = match selected {
-            Some((_, room)) => format!(" Peers in {} ", room.name),
+            Some((_, room)) => format!(" Peers in {} ", safe(&room.name)),
             None => " Peers ".into(),
         };
         let mut block = self.block(title, Pane::Peers);
@@ -514,13 +858,13 @@ impl App {
             .iter()
             .map(|peer| {
                 let row = Row::new([
-                    peer.peer.card.name.clone(),
+                    safe(&peer.peer.card.name),
                     peer.status.as_str().to_string(),
                     peer.conn.as_str().to_string(),
                     peer.latency_ms
                         .map(|ms| format!("{ms} ms"))
                         .unwrap_or_else(|| "-".into()),
-                    peer.peer.card.working_on.clone(),
+                    safe(&peer.peer.card.working_on),
                 ]);
                 if peer.status == PeerStatus::Pending {
                     row.style(Style::new().fg(Color::Yellow))
@@ -546,21 +890,30 @@ impl App {
 
     fn draw_pending(&self, frame: &mut Frame, area: Rect) {
         let pending = self.pending();
+        if pending.is_empty() {
+            let style = if self.focus == Pane::Pending {
+                Style::new().fg(Color::Cyan)
+            } else {
+                Style::new().fg(Color::DarkGray)
+            };
+            frame.render_widget(Paragraph::new(" Pending approvals (0)").style(style), area);
+            return;
+        }
         let mut block = self.block(
             format!(" Pending approvals ({}) ", pending.len()),
             Pane::Pending,
         );
-        if !pending.is_empty() && self.focus != Pane::Pending {
+        if self.focus != Pane::Pending {
             block = block.border_style(Style::new().fg(Color::Yellow));
         }
         let rows: Vec<Row> = pending
             .iter()
             .map(|(_, room, peer)| {
                 Row::new([
-                    peer.peer.card.name.clone(),
-                    room.name.clone(),
-                    peer.peer.card.human.clone(),
-                    peer.peer.card.repo.clone(),
+                    safe(&peer.peer.card.name),
+                    safe(&room.name),
+                    safe(&peer.peer.card.human),
+                    safe(&peer.peer.card.repo),
                 ])
                 .style(Style::new().fg(Color::Yellow))
             })
@@ -578,84 +931,395 @@ impl App {
         .block(block);
         self.render_table(frame, area, Pane::Pending, table, pending.len());
     }
-
-    fn draw_log(&self, frame: &mut Frame, area: Rect) {
-        let needle = self.filter.to_lowercase();
-        let lines: Vec<&LogLine> = self
-            .log
-            .iter()
-            .filter(|line| {
-                needle.is_empty()
-                    || [
-                        line.room.as_str(),
-                        line.from.as_str(),
-                        line.kind,
-                        line.body.as_str(),
-                    ]
-                    .iter()
-                    .any(|field| field.to_lowercase().contains(&needle))
-            })
-            .collect();
-        let visible = usize::from(area.height.saturating_sub(3));
-        let rows: Vec<Row> = lines[lines.len().saturating_sub(visible)..]
-            .iter()
-            .map(|line| {
-                Row::new([
-                    clock(line.at),
-                    line.room.clone(),
-                    line.from.clone(),
-                    line.kind.to_string(),
-                    line.body.clone(),
-                ])
-            })
-            .collect();
-        let title = if self.filter.is_empty() {
-            " Message log (UTC) ".to_string()
-        } else {
-            format!(" Message log (UTC)  filter: {} ", self.filter)
-        };
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(8),
-                Constraint::Length(14),
-                Constraint::Length(20),
-                Constraint::Length(8),
-                Constraint::Min(10),
-            ],
-        )
-        .header(header(["TIME", "ROOM", "FROM", "KIND", "MESSAGE"]))
-        .block(Block::bordered().title(title));
-        frame.render_widget(table, area);
-    }
 }
 
 fn header<const N: usize>(titles: [&'static str; N]) -> Row<'static> {
     Row::new(titles).style(Style::new().add_modifier(Modifier::BOLD))
 }
 
+fn pack(hints: &[Hint], width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let mut lines = vec![Line::default()];
+    let mut used = 0;
+    for (key, what) in hints {
+        let len = key.chars().count() + what.chars().count() + 3;
+        if used > 0 && used + len > width {
+            lines.push(Line::default());
+            used = 0;
+        }
+        used += len;
+        if let Some(line) = lines.last_mut() {
+            line.push_span(Span::from(format!(" {key}")).bold());
+            line.push_span(Span::from(format!(" {what} ")).fg(Color::DarkGray));
+        }
+    }
+    lines
+}
+
+fn sender_names(lines: &[&LogLine]) -> HashMap<String, String> {
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for line in lines {
+        let labels = by_name.entry(card_name(&line.from)).or_default();
+        if !labels.contains(&line.from.as_str()) {
+            labels.push(&line.from);
+        }
+    }
+    by_name
+        .into_iter()
+        .flat_map(|(name, labels)| {
+            let unique = labels.len() == 1;
+            labels.into_iter().map(move |label| {
+                let shown = if unique { name } else { label };
+                (label.to_string(), shown.to_string())
+            })
+        })
+        .collect()
+}
+
+fn card_name(label: &str) -> &str {
+    match label.rsplit_once(" (") {
+        Some((name, key)) if key.ends_with(')') && !name.is_empty() => name,
+        _ => label,
+    }
+}
+
+fn kind_color(kind: &str) -> Color {
+    match kind {
+        "heads_up" => Color::Blue,
+        "question" => Color::Yellow,
+        "answer" => Color::Green,
+        "handoff" => Color::Magenta,
+        _ => Color::DarkGray,
+    }
+}
+
+fn message_text(
+    line: &LogLine,
+    gap: bool,
+    names: &HashMap<String, String>,
+    peers: &HashMap<&str, &str>,
+) -> Text<'static> {
+    let dim = Style::new().fg(Color::DarkGray);
+    if line.kind == "event" {
+        let mut spans = vec![Span::styled(format!("{}  ", line.time), dim)];
+        if line.room != "-" {
+            spans.push(Span::styled(format!("{}  ", line.room), dim));
+        }
+        spans.push(Span::styled(line.body.replace('\n', " "), dim));
+        return Text::from(Line::from(spans));
+    }
+    let mut lines = Vec::new();
+    if gap {
+        lines.push(Line::default());
+    }
+    let from = names.get(&line.from).unwrap_or(&line.from);
+    let mut head = vec![
+        Span::styled(line.time.clone(), dim),
+        Span::from("  "),
+        Span::styled(line.room.clone(), Style::new().fg(Color::Cyan)),
+        Span::from("  "),
+        Span::from(from.clone()).bold(),
+        Span::from("  "),
+        Span::styled(line.kind, Style::new().fg(kind_color(line.kind)).bold()),
+    ];
+    if let Some(to) = &line.to {
+        let to = peers.get(to.as_str()).map_or(short(to), |name| name);
+        head.push(Span::styled(format!("  to {}", safe(to)), dim));
+    }
+    lines.push(Line::from(head));
+    lines.extend(
+        line.body
+            .split('\n')
+            .map(|text| Line::from(text.to_string())),
+    );
+    for link in &line.links {
+        lines.push(Line::styled(
+            link.clone(),
+            Style::new()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::UNDERLINED),
+        ));
+    }
+    Text::from(lines)
+}
+
+fn local_time(at: u64) -> String {
+    jiff::Timestamp::from_second(at.min(i64::MAX as u64) as i64)
+        .map(|ts| {
+            ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 fn log_line(entry: &LogEntry) -> LogLine {
-    let (from, kind, body) = match &entry.msg {
-        Some(msg) => (msg.from.clone(), msg.kind.as_str(), msg.body.as_str()),
-        None => ("-".into(), "event", entry.text.as_str()),
-    };
-    LogLine {
-        at: entry.at,
-        room: entry.room.clone().unwrap_or_else(|| "-".into()),
-        from,
-        kind,
-        body: body.lines().next().unwrap_or("").to_string(),
+    let room = entry.room.as_deref().map_or("-".into(), safe);
+    match &entry.msg {
+        Some(msg) => LogLine {
+            at: entry.at,
+            time: local_time(entry.at),
+            room,
+            from: safe(&msg.from),
+            to: msg.to.as_deref().map(safe),
+            kind: msg.kind.as_str(),
+            body: safe(msg.body.trim_end()),
+            links: msg
+                .links
+                .iter()
+                .map(|link| match &link.title {
+                    Some(title) => safe(&format!("{}  {title}", link.url)),
+                    None => safe(&link.url),
+                })
+                .collect(),
+        },
+        None => LogLine {
+            at: entry.at,
+            time: local_time(entry.at),
+            room,
+            from: "-".into(),
+            to: None,
+            kind: "event",
+            body: safe(&entry.text),
+            links: Vec::new(),
+        },
+    }
+}
+
+fn safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => skip_csi(&mut chars),
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || c == '\u{9c}' {
+                            break;
+                        }
+                        if c == '\x1b' {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\u{9b}' => skip_csi(&mut chars),
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn skip_csi(chars: &mut std::str::Chars) {
+    for c in chars.by_ref() {
+        if ('\x40'..='\x7e').contains(&c) {
+            break;
+        }
+    }
+}
+
+fn scrub(buf: &mut Buffer) {
+    for cell in buf.content.iter_mut() {
+        if cell.symbol().chars().any(char::is_control) {
+            cell.set_symbol(" ");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::clock;
+    use crate::proto::{Card, Link, Msg, MsgKind, Peer};
+    use crate::session::ConnType;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     #[test]
     fn clock_and_short() {
         assert_eq!(clock(86_400 + 3_723), "01:02:03");
         assert_eq!(short("abcdef0123456789xyz"), "abcdef0123456789");
         assert_eq!(short("abc"), "abc");
+    }
+
+    #[test]
+    fn safe_strips_escapes_and_controls() {
+        assert_eq!(safe("a\x1b[31mred\x1b[0m b"), "ared b");
+        assert_eq!(safe("x\x1b]0;title\x07y\x1b]8;;u\x1b\\z"), "xyz");
+        assert_eq!(safe("a\u{9b}2Jb\r\nc\x07"), "ab\nc");
+        assert_eq!(safe(r"lit \e[31m \x1b["), r"lit \e[31m \x1b[");
+    }
+
+    fn entry(seq: u64, room: &str, from: &str, kind: MsgKind, body: &str) -> LogEntry {
+        LogEntry {
+            seq,
+            at: 1_700_000_000 + seq * 60,
+            room: Some(room.into()),
+            text: String::new(),
+            msg: Some(Msg {
+                id: seq.to_string(),
+                room: room.into(),
+                from: from.into(),
+                to: None,
+                kind,
+                body: body.into(),
+                links: Vec::new(),
+                reply_to: None,
+            }),
+        }
+    }
+
+    fn peer(name: &str, transport: &str, status: PeerStatus) -> PeerView {
+        PeerView {
+            peer: Peer {
+                identity: format!("{transport}-identity"),
+                transport: transport.into(),
+                card: Card {
+                    name: name.into(),
+                    working_on: "the auth refactor".into(),
+                    ..Card::default()
+                },
+            },
+            status,
+            conn: ConnType::Direct,
+            latency_ms: Some(12),
+        }
+    }
+
+    fn sample() -> App {
+        let mut app = App::new(PathBuf::from("/nonexistent"));
+        app.sessions.push(Live {
+            path: PathBuf::from("/nonexistent/s1"),
+            ov: Overview {
+                session: "5f3a9c0e7d2b4a61aa".into(),
+                pid: 4242,
+                identity: String::new(),
+                transport: String::new(),
+                rooms: vec![RoomView {
+                    id: "r1".into(),
+                    name: "auth-refactor".into(),
+                    role: Role::Host,
+                    joined: true,
+                    peers: vec![
+                        peer("bob", "transportbob0123456789", PeerStatus::Active),
+                        peer("carol\x1b[31m", "transportcarol", PeerStatus::Pending),
+                    ],
+                }],
+                unread: 2,
+            },
+        });
+        let mut long = entry(
+            2,
+            "auth-refactor",
+            "GLaDOS (MacWorker) (a2e1a9f0c3d4b5e6)",
+            MsgKind::Question,
+            "First paragraph that is long enough to wrap across several lines when the terminal is narrow, so the reader never loses words.\n\nSecond paragraph after a blank line. Unicode: café, naïve, 日本語, emoji 🚀✨.",
+        );
+        if let Some(msg) = long.msg.as_mut() {
+            msg.links = vec![
+                Link {
+                    url: "https://github.com/telchine/agent-p2p/pull/42".into(),
+                    title: Some("PR #42".into()),
+                },
+                Link {
+                    url: format!("https://example.com/{}", "x".repeat(150)),
+                    title: None,
+                },
+            ];
+            msg.to = Some("transportbob0123456789".into());
+        }
+        app.add_log(&[
+            LogEntry {
+                seq: 1,
+                at: 1_700_000_000,
+                room: Some("auth-refactor".into()),
+                text: "approved Secretary Dih (a2e1a9f0c3d4b5e6)".into(),
+                msg: None,
+            },
+            long,
+            entry(
+                3,
+                "auth-refactor",
+                "Secretary Dih (ffee001122334455)",
+                MsgKind::Answer,
+                "Here is \x1b[31mred\x1b[0m art \x1b]0;pwned\x07 and literal \\e[31m text.",
+            ),
+            entry(
+                4,
+                "auth-refactor",
+                "Secretary Dih (ffee001122334455)",
+                MsgKind::Handoff,
+                "Done. Over to you.",
+            ),
+        ]);
+        app
+    }
+
+    fn render(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                let row: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+                row.trim_end().to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn log_view_wraps_and_strips_escapes() {
+        let mut app = sample();
+        app.view = View::Log;
+        app.log_top = Some(0);
+        app.add_log(&[entry(
+            5,
+            "auth-refactor",
+            "bob (0000)",
+            MsgKind::HeadsUp,
+            "late",
+        )]);
+        let screen = render(&app, 80, 24);
+        assert!(screen.contains("GLaDOS (MacWorker)  question  to bob"));
+        assert!(screen.contains("Second paragraph after a blank line."));
+        assert!(screen.contains("https://github.com/telchine/agent-p2p/pull/42  PR #42"));
+        assert!(screen.contains("new messages below, G to follow"));
+        assert!(!screen.contains("question  a2e1a9f0"));
+        assert!(!screen.contains('\x1b'));
+        assert!(!screen.contains("pwned"));
+        let last = screen.lines().last().unwrap_or_default();
+        assert!(last.contains("? help") && last.contains("q back"), "{last}");
+        app.log_top = None;
+        let screen = render(&app, 80, 24);
+        assert!(screen.contains("Here is red art  and literal \\e[31m text."));
+        assert!(screen.contains("Done. Over to you."));
+    }
+
+    #[test]
+    fn footer_and_help_fit_small_screens() {
+        let mut app = sample();
+        for (w, h) in [(120, 40), (80, 24), (50, 15), (40, 12), (10, 3), (1, 1)] {
+            for view in [View::Dashboard, View::Log] {
+                app.view = view;
+                app.help = false;
+                render(&app, w, h);
+                app.help = true;
+                render(&app, w, h);
+            }
+        }
+        app.help = false;
+        app.view = View::Dashboard;
+        let screen = render(&app, 50, 15);
+        assert!(screen.ends_with(" Tab pane  j/k move  l log  a approve  ? help\n q quit"));
+        app.help = true;
+        let screen = render(&app, 50, 15);
+        assert!(screen.contains("open the message log") && screen.contains("j for more"));
     }
 }
