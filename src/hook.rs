@@ -232,6 +232,8 @@ mod tests {
                                 transport: String::new(),
                                 rooms: vec![],
                                 unread: unread.load(Ordering::SeqCst),
+                                name: String::new(),
+                                cwd: String::new(),
                             }),
                             _ => {
                                 let n = unread.swap(0, Ordering::SeqCst);

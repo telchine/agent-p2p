@@ -11,6 +11,37 @@ Done:
 Decided:
 - **Sort, do not hide.** Idle sessions stay visible so they can still be stopped; they just sit below the ones that matter.
 
+## 2026-12-11: Full-screen panes and readable sessions
+
+Done:
+- `Enter` or `z` shows the focused pane full screen (Sessions, Rooms, Peers, Pending, Log); `Tab` moves to the next pane full screen, `q`/`Esc` goes back with focus and selection kept. Actions work there as on the dashboard. The full-screen Peers pane wraps WORKING ON.
+- Panes with more rows than fit show `selected/total` in the bottom border. Table offsets are kept per pane between frames, so the view no longer resets each draw.
+- `Overview` gains `name` (the session's card name, from its rooms) and `cwd` (the session process's working directory), both `serde(default)`. The Sessions pane shows AGENT, DIR and ROOMS, plus PID and a short session id when wide or full screen.
+- The dashboard splits the capped top area so Rooms and Pending keep their rows when Sessions or Peers are long.
+
+Decided:
+- `cwd` instead of reading the agent process from the pid: the MCP session runs in the agent's working directory, so it costs one call and no platform code.
+
+## 2026-12-11: TUI message log, help and responsive footer
+
+Done:
+- Full-screen message log (`l`, or `Enter` on the new log pane): local HH:MM, room, card name, coloured kind, recipient, then the body wrapped with its paragraphs and links on their own lines. Scrolls with `j`/`k`, `PgUp`/`PgDn`, `g`/`G`; follows the newest while at the bottom, shows "new messages below" when not.
+- The dashboard log uses the same wrapped blocks. Top panes are sized to their rows (at most a third of the height) and the log gets the rest; an empty pending pane is a one-line strip.
+- Senders show the card name; the identity prefix only when two labels share a name. Events are one dim line each; `e` hides them.
+- Footer hints wrap onto as many lines as they need and sit in the last rows of the frame; when the full set needs more than two lines a short set with `? help` is shown. `?` opens a scrollable key list.
+- Peer text is stripped of ESC sequences (CSI, OSC, DCS and friends), C1 CSI and control characters except newline, and every drawn cell holding a control character is blanked after each frame. Literal `\e[` text shows as text.
+
+Decided:
+- `jiff` (already built via rmcp, no new crates on unix) for local time; std has no time zones.
+- ratatui's `unstable-rendered-line-info` for `Paragraph::line_count`, so scroll math uses ratatui's own wrapping. Each message is its own paragraph, so no `u16` scroll limit on a long log.
+
+Verified:
+- TestBackend renders at 175x60, 120x40, 80x24, 50x15, 40x12 and smaller; tests keep the footer, wrapping, escape stripping and no-panic checks. The real binary started and quit cleanly in a 50x15 pty.
+
+Open:
+- Every frame rewraps the whole visible log (up to 2000 entries). Cache per width if it ever shows.
+- The half-visible footer on a tall screen is most likely the terminal window not being a whole number of cells high; the frame always ends with the footer. Not reproduced.
+
 ## 2026-12-11: Idle wake and desktop notifications
 
 Done:
