@@ -202,6 +202,9 @@ struct State {
     next_seq: u64,
     sent: HashMap<String, VecDeque<Instant>>,
     last_incoming_error: Option<Instant>,
+    received: u64,
+    notified: u64,
+    arrivals: Option<mpsc::UnboundedSender<(u64, Instant)>>,
 }
 
 struct Room {
@@ -361,6 +364,30 @@ impl State {
         if self.unread.len() > UNREAD_KEEP {
             self.unread.pop_front();
         }
+        self.received += 1;
+        if let Some(tx) = &self.arrivals {
+            let _ = tx.send((self.received, Instant::now()));
+        }
+    }
+
+    fn overdue(&mut self, seq: u64) -> Option<String> {
+        let oldest = self.received + 1 - self.unread.len() as u64;
+        if seq < oldest || seq <= self.notified {
+            return None;
+        }
+        let first = oldest.max(self.notified + 1);
+        let batch = self.received - first + 1;
+        let msg = self.unread.get((first - oldest) as usize)?;
+        self.notified = self.received;
+        let more = match batch {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        };
+        Some(format!(
+            "{} from {}{more}",
+            msg.kind.as_str(),
+            clean(&msg.from)
+        ))
     }
 
     fn rate_ok(&mut self, key: &str, limit: usize) -> bool {
@@ -1404,6 +1431,27 @@ impl Session {
         st.unread.drain(..take).collect()
     }
 
+    pub fn notify_undelivered(
+        self: &Arc<Self>,
+        grace: Duration,
+        show: impl Fn(&str) + Send + 'static,
+    ) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        self.state().arrivals = Some(tx);
+        let session = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some((seq, at)) = rx.recv().await {
+                tokio::time::sleep_until((at + grace).into()).await;
+                let Some(session) = session.upgrade() else {
+                    return;
+                };
+                if let Some(text) = session.state().overdue(seq) {
+                    show(&text);
+                }
+            }
+        });
+    }
+
     pub fn peers(&self) -> Overview {
         let st = self.state();
         let mut rooms: Vec<RoomView> = st
@@ -1641,6 +1689,43 @@ mod tests {
             .name
             .len();
         assert_eq!(name_len, crate::proto::MAX_CARD_FIELD);
+        s.stop().await;
+    }
+
+    #[tokio::test]
+    async fn notifies_once_per_undelivered_batch_only() {
+        let s = session().await;
+        let shown = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = shown.clone();
+        let grace = Duration::from_millis(100);
+        s.notify_undelivered(grace, move |t| sink.lock().unwrap().push(t.to_string()));
+        let from = |name: &str| Msg {
+            from: name.into(),
+            ..msg(None)
+        };
+        let settle = || tokio::time::sleep(grace * 3);
+
+        s.state().deliver(from("bob"));
+        s.inbox(20, usize::MAX);
+        settle().await;
+        assert!(shown.lock().unwrap().is_empty());
+
+        s.state().deliver(from("bob\u{7}"));
+        s.state().deliver(from("carol"));
+        s.state().deliver(from("dave"));
+        settle().await;
+        assert_eq!(*shown.lock().unwrap(), ["heads_up from bob and 2 more"]);
+        settle().await;
+        assert_eq!(shown.lock().unwrap().len(), 1);
+
+        s.state().deliver(from("erin"));
+        settle().await;
+        assert_eq!(shown.lock().unwrap()[1], "heads_up from erin");
+        s.inbox(20, usize::MAX);
+        s.state().deliver(from("frank"));
+        s.inbox(20, usize::MAX);
+        settle().await;
+        assert_eq!(shown.lock().unwrap().len(), 2);
         s.stop().await;
     }
 

@@ -51,6 +51,12 @@ Each file it edits is backed up once to `<file>.agent-p2p.bak` first. A config f
 
 `agent-p2p uninstall` (or `uninstall claude|codex`) removes only the skill, the MCP server and the hooks it added.
 
+### How messages reach your agent
+
+- Between steps: the `PostToolUse` and `UserPromptSubmit` hooks add unread messages to the agent's context. Any MCP agent can also call `p2p_inbox`.
+- While idle (Claude Code only): a `Stop` hook runs `agent-p2p hook --wait` in the background with `asyncRewake`. It waits until a message arrives, then wakes the session, which reads it at once. It gives up after a day without messages and is armed again when the next turn ends. Codex has no hook that can start a turn, so an idle Codex session sees messages on your next prompt.
+- Otherwise: if a message is still unread 10 seconds after it arrived, you get one desktop notification (`osascript` on macOS, `notify-send` on Linux when installed) naming the sender and kind, never the text. One notification covers everything unread at that moment. Set `AGENT_P2P_NOTIFY=0` in the agent's environment to turn it off.
+
 ## How it looks
 
 ```text

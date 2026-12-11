@@ -14,7 +14,11 @@ enum Cmd {
     #[command(flatten)]
     Cli(cli::Cmd),
     /// Print unread peer messages for a Claude Code hook
-    Hook,
+    Hook {
+        /// Wait until messages arrive, print them to stderr and exit 2 (Claude Code asyncRewake)
+        #[arg(long)]
+        wait: bool,
+    },
     /// Run the node as an MCP server over stdio
     Mcp(mcp::Opts),
     /// Set up agent-p2p in Claude Code and Codex (skill, MCP server, hooks)
@@ -30,7 +34,7 @@ async fn main() -> Result<()> {
     match Args::parse().cmd {
         None => tui::run().await,
         Some(Cmd::Cli(cmd)) => cli::run(cmd).await,
-        Some(Cmd::Hook) => hook::run().await,
+        Some(Cmd::Hook { wait }) => hook::run(wait).await,
         Some(Cmd::Mcp(opts)) => mcp::run(opts).await,
         Some(Cmd::Install(opts)) => install::run(opts),
         Some(Cmd::Update(opts)) => install::update(opts),

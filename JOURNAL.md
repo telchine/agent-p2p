@@ -2,6 +2,32 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-11: Idle wake and desktop notifications
+
+Done:
+- `agent-p2p hook --wait`: finds its session like `hook`, polls the control socket every second, and when messages are unread drains them through the same wrap and caps, prints them to stderr and exits 2. Exits 0 when the session goes away, a minute before its one-day limit, or when a newer watcher has written its pid to `run/<session>.wait`.
+- `install claude` adds it on `Stop` with `asyncRewake: true` and `timeout: 86400`; `install` replaces stale entries of ours whole and `uninstall` removes it. Codex gets no `Stop` entry.
+- The MCP process shows one desktop notification when messages are still unread 10 seconds after arrival: `osascript` with the text passed through `on run argv`, or `notify-send --`, else nothing. Text is sender label and kind, never the body. `AGENT_P2P_NOTIFY=0` turns it off.
+
+Decided:
+- **asyncRewake on `Stop`.** Claude Code docs: an `asyncRewake` hook "runs in the background and wakes Claude on exit code 2", "wakes Claude immediately even when the session is idle", and "Claude Code still enforces `timeout`". Arming on every `Stop` also covers messages already pending when a turn ends: the watcher fires at once.
+- **Poll, not a blocking ctl request.** One `Overview` per second over a local socket costs nothing, needs no change to the session, and the same loop checks for supersession and a vanished session. A blocking request would need a notifier in the session and a second call path without the 2 s call timeout.
+- **Draining is the single source.** `Unread` drains under the session lock, so the watcher and the step hooks never deliver the same message twice.
+- **Notifications cover the whole unread batch** when the oldest unnotified message is 10 s overdue, so a burst gives one notification, and a message is never notified twice.
+- **No watcher in `claude -p` or SDK sessions.** Tried: `claude -p` with the hook waited for the watcher and only ended when killed at 60 s. Those sessions set `CLAUDE_CODE_ENTRYPOINT=sdk-cli` (interactive ones `cli`), so `--wait` exits at once when it starts with `sdk`. With that, `-p` ends in 3 s.
+- **Codex has no idle wake.** Its docs: "Finishing a background hook doesn't start a new turn."
+- **Channels rejected for now**: `claude/channel` is a research preview behind `--dangerously-load-development-channels`, interactive only, and Team/Enterprise orgs must enable it.
+
+Verified:
+- A real interactive Claude Code session (haiku, in a pty, real config plus `--settings` with only the Stop hook, `--mcp-config` with the debug binary) joined a loopback room, went idle, and woke when a second MCP process sent a question; the transcript shows the peer message as Stop hook feedback and the reply. Run twice, the second with `CLAUDE_CODE_ENTRYPOINT` unset.
+- One manual `osascript` notification with a quote-and-`do shell script` payload in the text: shown as plain text, nothing ran.
+
+Open:
+- `CLAUDE_CODE_ENTRYPOINT` is not documented; if it changes, `-p` sessions with the hook hang again.
+- Claude Code labels the wake text "Stop hook blocking error"; the agent still read and answered it.
+- The docs give no maximum `timeout`; 86400 is assumed to be honoured. A session idle for over a day is not woken until the next turn ends.
+- A watcher armed by one turn can also fire mid-turn if a message lands while Claude works; the message is still delivered once.
+
 ## 2026-12-11: agent-p2p update
 
 Done:

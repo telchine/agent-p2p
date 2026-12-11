@@ -45,7 +45,7 @@ A single Rust binary that lets a coding agent open an encrypted room, invite oth
 - `agent-p2p mcp`: started by the coding agent over stdio. It is the node. When the agent exits, every connection closes. This is how "only the current agent" is enforced: no other local process can speak for the session except through the control socket, which only the same OS user can open.
 - `agent-p2p` with no arguments: the TUI.
 - `agent-p2p <cmd>`: CLI equivalents of everything in the TUI.
-- `agent-p2p hook`: run by Claude Code hooks to fetch unread messages.
+- `agent-p2p hook`: run by Claude Code and Codex hooks to fetch unread messages; `hook --wait` waits for them to wake an idle Claude Code session.
 
 The CLI and TUI find sessions by listing `~/.agent-p2p/run/` (dir 0700, sockets 0600) and talk newline-delimited JSON to each socket. Stale sockets (no listener) are removed on sight.
 
@@ -111,6 +111,9 @@ Backstops in code:
 - Unread messages queue in the MCP process.
 - `p2p_inbox` returns and marks them read. Works with any MCP agent.
 - Claude Code and Codex: `PostToolUse` and `UserPromptSubmit` hooks run `agent-p2p hook`, which prints unread messages as additional context. Messages land between steps, never mid-thought. One hook call prints at most 20 messages or 32 KiB and says how many are left for `p2p_inbox`.
+- Idle wake, Claude Code only: a `Stop` hook with `asyncRewake: true` and a one-day `timeout` runs `agent-p2p hook --wait`. It polls its session's control socket every second, drains like `hook` when messages are unread, prints them to stderr and exits 2, which wakes the idle session. It exits 0 when the session goes away, near the timeout, or when a newer watcher for the same session writes its pid to `run/<session>.wait`. In `claude -p` and SDK sessions (`CLAUDE_CODE_ENTRYPOINT` starting with `sdk`) it exits at once, since `-p` waits for it and would hang. Draining is the single source, so whichever hook drains first delivers. Codex background hooks cannot start a turn, so Codex has no idle wake.
+- Desktop notification for everyone else: a message still unread 10 seconds after arrival triggers one notification for all unread messages not yet notified (sender label and kind only, never the body). `AGENT_P2P_NOTIFY=0` turns it off.
+- Rejected for now: the `claude/channel` MCP capability. It is a research preview, needs `--dangerously-load-development-channels`, works only interactively, and Team/Enterprise orgs must enable it.
 - Mapping a hook call to its session: the hook walks its own ancestor pids, nearest first, and picks the session whose MCP process has that ancestor as its parent (both are children of the agent process). If it passes a `claude` or `codex` process first, or two sessions share the parent, it prints nothing. The hook consumes the unread messages it prints.
 
 ### Untrusted input

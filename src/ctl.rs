@@ -113,7 +113,7 @@ async fn handle(session: &Arc<Session>, req: Request, stopped: &Arc<Notify>) -> 
     }
 }
 
-async fn serve_conn<F, Fut>(stream: UnixStream, handler: F) -> Result<()>
+pub(crate) async fn serve_conn<F, Fut>(stream: UnixStream, handler: F) -> Result<()>
 where
     F: Fn(Request) -> Fut,
     Fut: Future<Output = Response>,

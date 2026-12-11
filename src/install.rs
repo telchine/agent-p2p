@@ -8,16 +8,16 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde_json::{Map, Value, json};
 
+use crate::hook;
 use crate::session::{self, Relay};
 
 pub const SKILL: &str = include_str!("../skills/agent-p2p/SKILL.md");
 
 const NAME: &str = "agent-p2p";
 const REPO: &str = "https://github.com/telchine/agent-p2p";
-const HOOK_EVENTS: [(&str, Option<&str>); 2] =
-    [("PostToolUse", Some("*")), ("UserPromptSubmit", None)];
 
 type Change = Option<&'static str>;
+type HookEntry = (&'static str, Option<&'static str>, Value);
 
 #[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
 pub enum Agent {
@@ -53,6 +53,24 @@ impl Agent {
             Agent::Claude => dirs.claude.join("skills/agent-p2p"),
             Agent::Codex => dirs.home.join(".agents/skills/agent-p2p"),
         }
+    }
+
+    fn hooks(self, exe: &str) -> Vec<HookEntry> {
+        let hook = json!({"type": "command", "command": format!("{exe} hook")});
+        let mut hooks = vec![
+            ("PostToolUse", Some("*"), hook.clone()),
+            ("UserPromptSubmit", None, hook),
+        ];
+        if self == Agent::Claude {
+            let wait = json!({
+                "type": "command",
+                "command": format!("{exe} hook --wait"),
+                "asyncRewake": true,
+                "timeout": hook::WAIT_SECS,
+            });
+            hooks.push(("Stop", None, wait));
+        }
+        hooks
     }
 
     fn hooks_file(self, dirs: &Dirs) -> PathBuf {
@@ -286,8 +304,9 @@ fn install(
     dry: bool,
     claude_cli: bool,
 ) -> Result<Vec<String>> {
-    let hook = format!("{exe} hook");
-    let hooks = edit_json(&agent.hooks_file(dirs), dry, |root| set_hooks(root, &hook))?;
+    let hooks = edit_json(&agent.hooks_file(dirs), dry, |root| {
+        set_hooks(root, &agent.hooks(exe))
+    })?;
     let mut steps = vec![match hooks {
         Some(done) => format!("hooks {}", verb(dry, done)),
         None => "hooks already present".into(),
@@ -463,21 +482,22 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
 }
 
 fn is_ours(hook: &Value) -> bool {
-    hook["command"]
-        .as_str()
-        .is_some_and(|c| c.ends_with("agent-p2p hook"))
+    hook["command"].as_str().is_some_and(|c| {
+        let c = c.strip_suffix(" --wait").unwrap_or(c);
+        c.ends_with("agent-p2p hook")
+    })
 }
 
-fn set_hooks(root: &mut Map<String, Value>, command: &str) -> Result<Change> {
+fn set_hooks(root: &mut Map<String, Value>, wanted: &[HookEntry]) -> Result<Change> {
     let hooks = root
         .entry("hooks")
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .context("\"hooks\" is not an object")?;
     let mut change = None;
-    for (event, matcher) in HOOK_EVENTS {
+    for (event, matcher, want) in wanted {
         let list = hooks
-            .entry(event)
+            .entry(*event)
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .with_context(|| format!("hooks.{event} is not a list"))?;
@@ -488,14 +508,14 @@ fn set_hooks(root: &mut Map<String, Value>, command: &str) -> Result<Change> {
             };
             for hook in inner.iter_mut().filter(|h| is_ours(h)) {
                 found = true;
-                if hook["command"] != command {
-                    hook["command"] = command.into();
+                if hook != want {
+                    *hook = want.clone();
                     change = Some("updated");
                 }
             }
         }
         if !found {
-            let inner = json!([{"type": "command", "command": command}]);
+            let inner = json!([want]);
             list.push(match matcher {
                 Some(m) => json!({"matcher": m, "hooks": inner}),
                 None => json!({"hooks": inner}),
@@ -599,7 +619,6 @@ mod tests {
     use super::*;
 
     const EXE: &str = "/opt/bin/agent-p2p";
-    const HOOK: &str = "/opt/bin/agent-p2p hook";
 
     fn dirs(home: &Path) -> Dirs {
         Dirs {
@@ -615,10 +634,16 @@ mod tests {
         dir
     }
 
+    fn claude_hooks() -> Vec<HookEntry> {
+        Agent::Claude.hooks(EXE)
+    }
+
     fn ours_count(v: &Value) -> usize {
-        HOOK_EVENTS
-            .iter()
-            .filter_map(|(e, _)| v["hooks"][e].as_array())
+        v["hooks"]
+            .as_object()
+            .into_iter()
+            .flat_map(|events| events.values())
+            .filter_map(Value::as_array)
             .flatten()
             .filter_map(|entry| entry["hooks"].as_array())
             .flatten()
@@ -635,15 +660,19 @@ mod tests {
         let home = temp_home();
         let path = home.join(".claude/settings.json");
         assert_eq!(
-            edit_json(&path, false, |r| set_hooks(r, HOOK)).unwrap(),
+            edit_json(&path, false, |r| set_hooks(r, &claude_hooks())).unwrap(),
             Some("added")
         );
         let v = read_json(&path);
-        assert_eq!(ours_count(&v), 2);
+        assert_eq!(ours_count(&v), 3);
         assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "*");
+        assert_eq!(
+            v["hooks"]["Stop"][0]["hooks"][0],
+            json!({"type": "command", "command": "/opt/bin/agent-p2p hook --wait", "asyncRewake": true, "timeout": hook::WAIT_SECS})
+        );
         let before = fs::read_to_string(&path).unwrap();
         assert_eq!(
-            edit_json(&path, false, |r| set_hooks(r, HOOK)).unwrap(),
+            edit_json(&path, false, |r| set_hooks(r, &claude_hooks())).unwrap(),
             None
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
@@ -665,12 +694,12 @@ mod tests {
 }
 "#;
         fs::write(&path, original).unwrap();
-        edit_json(&path, false, |r| set_hooks(r, HOOK)).unwrap();
+        edit_json(&path, false, |r| set_hooks(r, &claude_hooks())).unwrap();
         let v = read_json(&path);
         assert_eq!(v["model"], "opus");
         assert_eq!(v["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "other");
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "stop");
-        assert_eq!(ours_count(&v), 2);
+        assert_eq!(ours_count(&v), 3);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.find("\"model\"") < text.find("\"hooks\""));
         assert!(text.find("\"hooks\"") < text.find("\"zeta\""));
@@ -695,21 +724,23 @@ mod tests {
     }
 
     #[test]
-    fn stale_hook_path_updated_in_place() {
+    fn stale_hooks_updated_in_place() {
         let home = temp_home();
         let path = home.join("settings.json");
         fs::write(
             &path,
-            r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "x"}, {"type": "command", "command": "/old/agent-p2p hook"}]}]}}"#,
+            r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "x"}, {"type": "command", "command": "/old/agent-p2p hook"}]}], "Stop": [{"hooks": [{"type": "command", "command": "/old/agent-p2p hook --wait"}]}]}}"#,
         )
         .unwrap();
-        edit_json(&path, false, |r| set_hooks(r, HOOK)).unwrap();
+        edit_json(&path, false, |r| set_hooks(r, &claude_hooks())).unwrap();
         let v = read_json(&path);
         let list = v["hooks"]["UserPromptSubmit"].as_array().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["hooks"][0]["command"], "x");
-        assert_eq!(list[0]["hooks"][1]["command"], HOOK);
-        assert_eq!(ours_count(&v), 2);
+        assert_eq!(list[0]["hooks"][1]["command"], "/opt/bin/agent-p2p hook");
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0], claude_hooks()[2].2);
+        assert_eq!(ours_count(&v), 3);
         fs::remove_dir_all(home).unwrap();
     }
 
