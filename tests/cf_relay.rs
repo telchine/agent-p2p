@@ -23,6 +23,12 @@ fn home(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("agent-p2p-cf-{name}-{}", &random_token()[..12]))
 }
 
+fn drop_home(dir: &PathBuf) {
+    if dir.starts_with(std::env::temp_dir()) {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 fn card(name: &str) -> Card {
     Card {
         name: name.into(),
@@ -53,24 +59,32 @@ fn conn_to(s: &Session, name: &str) -> Option<ConnType> {
 #[ignore = "needs `npx wrangler dev --port 8787` in relay-worker/ with RELAY_TOKEN=x"]
 async fn room_over_the_cloudflare_relay() {
     let url: RelayUrl = RELAY.parse().unwrap();
-    let host_endpoint = relay_only(&Relay::Custom(url.clone()), Some(TOKEN)).await;
-    tokio::time::timeout(Duration::from_secs(10), host_endpoint.online())
+    let relay = Relay::Custom(url.clone());
+
+    let wrong = relay_only(&relay, Some("wrong")).await;
+    tokio::time::timeout(Duration::from_secs(3), wrong.online())
         .await
-        .expect("the host reaches the relay");
-    let host = Session::start_with(home("host"), host_endpoint).unwrap();
-    let member = Session::start_with(home("member"), relay_only(&Relay::None, None).await).unwrap();
+        .expect_err("a wrong token is refused");
+    wrong.close().await;
+
+    let host_home = home("host");
+    let member_home = home("member");
+    unsafe { std::env::set_var("AGENT_P2P_HOME", &host_home) };
+    let host = Session::start(relay, Some(TOKEN.into())).await.unwrap();
+    let member =
+        Session::start_with(member_home.clone(), relay_only(&Relay::None, None).await).unwrap();
 
     let link = host.open_room("cf", card("host")).await.unwrap();
-    let mut ticket = Ticket::from_link(&link).unwrap();
-    assert_eq!(ticket.host.ip_addrs().count(), 0);
-    assert_eq!(ticket.host.relay_urls().next(), Some(&url));
-    ticket.relay = Some(url);
-    ticket.relay_token = Some(TOKEN.into());
+    let ticket = Ticket::from_link(&link).unwrap();
+    assert_eq!(
+        ticket.host.relay_urls().next(),
+        Some(&url),
+        "the host reaches the relay"
+    );
+    assert_eq!(ticket.relay.as_ref(), Some(&url));
+    assert_eq!(ticket.relay_token.as_deref(), Some(TOKEN));
 
-    let state = member
-        .join(&ticket.to_link().unwrap(), card("member"))
-        .await
-        .unwrap();
+    let state = member.join(&link, card("member")).await.unwrap();
     assert_eq!(state, JoinState::Pending);
     host.approve("member", false).await.unwrap();
     until("welcome", || member.peers().rooms.iter().any(|r| r.joined)).await;
@@ -95,4 +109,9 @@ async fn room_over_the_cloudflare_relay() {
 
     assert_eq!(conn_to(&host, "member"), Some(ConnType::Relay));
     assert_eq!(conn_to(&member, "host"), Some(ConnType::Relay));
+
+    host.stop().await;
+    member.stop().await;
+    drop_home(&host_home);
+    drop_home(&member_home);
 }
