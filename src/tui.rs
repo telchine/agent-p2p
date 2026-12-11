@@ -144,6 +144,7 @@ impl App {
             }
             sessions.push(Live { path, ov });
         }
+        sessions.sort_by_key(|live| live.ov.rooms.is_empty());
         self.sessions = sessions;
         if added {
             self.log.sort_by_key(|line| line.at);
@@ -309,11 +310,7 @@ impl App {
             },
             KeyCode::Char('x') => match self.sessions.get(self.sel[0]) {
                 Some(live) => {
-                    let question = format!(
-                        "Stop session {} (pid {})? Every connection drops.",
-                        short(&live.ov.session),
-                        live.ov.pid
-                    );
+                    let question = stop_question(&live.ov);
                     let path = live.path.clone();
                     self.confirm(question, path, Request::Stop);
                 }
@@ -630,6 +627,20 @@ impl App {
     }
 }
 
+fn stop_question(ov: &Overview) -> String {
+    let rooms = if ov.rooms.is_empty() {
+        "no rooms".to_string()
+    } else {
+        let names: Vec<&str> = ov.rooms.iter().map(|room| room.name.as_str()).collect();
+        format!("rooms: {}", names.join(", "))
+    };
+    format!(
+        "Stop session {} (pid {}, {rooms})? Every connection drops.",
+        short(&ov.session),
+        ov.pid
+    )
+}
+
 fn header<const N: usize>(titles: [&'static str; N]) -> Row<'static> {
     Row::new(titles).style(Style::new().add_modifier(Modifier::BOLD))
 }
@@ -657,5 +668,33 @@ mod tests {
         assert_eq!(clock(86_400 + 3_723), "01:02:03");
         assert_eq!(short("abcdef0123456789xyz"), "abcdef0123456789");
         assert_eq!(short("abc"), "abc");
+    }
+
+    #[test]
+    fn stop_question_names_the_rooms() {
+        let room = |name: &str| RoomView {
+            id: name.into(),
+            name: name.into(),
+            role: Role::Member,
+            joined: true,
+            peers: Vec::new(),
+        };
+        let mut ov = Overview {
+            session: "92741a81408b".into(),
+            pid: 1957,
+            identity: String::new(),
+            transport: String::new(),
+            rooms: Vec::new(),
+            unread: 0,
+        };
+        assert_eq!(
+            stop_question(&ov),
+            "Stop session 92741a81408b (pid 1957, no rooms)? Every connection drops."
+        );
+        ov.rooms = vec![room("juristic"), room("auth")];
+        assert_eq!(
+            stop_question(&ov),
+            "Stop session 92741a81408b (pid 1957, rooms: juristic, auth)? Every connection drops."
+        );
     }
 }

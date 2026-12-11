@@ -2,6 +2,15 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-11: TUI says which session you stop
+
+Done:
+- Every open Claude Code session runs its own MCP process, so the Sessions pane fills with idle sessions. A user pressed `x` on an idle one, got "confirmed", and thought they had left a room they were still in.
+- The stop prompt now names the session's rooms ("no rooms" or "rooms: juristic"). Sessions in rooms are listed first.
+
+Decided:
+- **Sort, do not hide.** Idle sessions stay visible so they can still be stopped; they just sit below the ones that matter.
+
 ## 2026-12-11: Idle wake and desktop notifications
 
 Done:
