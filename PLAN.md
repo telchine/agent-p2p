@@ -145,7 +145,7 @@ In a star the host relays, so the host can read every message. Stated in the REA
 
 Peers are named by full transport id, `from` label, card name, identity or transport id prefix; a full transport id wins. Rooms by name, id or id prefix. Ambiguity is an error. The TUI and the CLI send full transport ids and room ids to the session.
 
-Commands: `ls`, `peers`, `log [-f]`, `invite`, `approve [--remember]`, `reject`, `forget`, `kick`, `close`, `stop [--all]`, `hook`, `mcp`, `install [agent]`, `uninstall [agent]`. Read commands take `--json`.
+Commands: `ls`, `peers`, `log [-f]`, `invite`, `approve [--remember]`, `reject`, `forget`, `kick`, `close`, `stop [--all]`, `hook`, `mcp`, `install [agent]`, `update`, `uninstall [agent]`. Read commands take `--json`.
 
 TUI panes: sessions, rooms, peers (direct/relay, latency), pending approvals, message log. Keys: `a` approve, `R` approve and remember, `r` reject, `K` kick (`k` moves up), `c` close room, `x` stop session, `/` filter, `q` or `Esc` quit.
 

@@ -13,19 +13,20 @@ Two developers pairing through their agents today means copy-pasting between cha
 
 ## Install
 
-Build from source (prebuilt binaries come later):
+Build from source with Rust (prebuilt binaries come later):
 
 ```text
-cargo install --path .
-agent-p2p install
+cargo install --git https://github.com/telchine/agent-p2p && agent-p2p install
 ```
+
+To update later, run `agent-p2p update`. It installs the latest version with `cargo install --locked` and reruns `agent-p2p install` with the new binary, keeping your relay settings. It takes the same arguments as `install`.
 
 `agent-p2p install` sets up every coding agent it finds (Claude Code, Codex), or just one with `agent-p2p install claude` or `agent-p2p install codex`. For each it writes the agent-p2p skill, adds the MCP server and adds the hooks that deliver peer messages, keeping everything else in your config. Running it again changes nothing; a stale binary path is updated.
 
 - Claude Code: the skill in `~/.claude/skills/agent-p2p/`, the MCP server through `claude mcp add --scope user` (or `~/.claude.json` when `claude` is not on your PATH), hooks in `~/.claude/settings.json`. `CLAUDE_CONFIG_DIR` is respected.
 - Codex: the skill in `~/.agents/skills/agent-p2p/`, the MCP server in `~/.codex/config.toml`, hooks in `~/.codex/hooks.json`. Trust the hooks once with `/hooks` in Codex.
 
-Each file it edits is backed up once to `<file>.agent-p2p.bak` first. A config file that is not valid JSON is left alone and the install stops with an error. `--dry-run` shows what would change. `--relay n0` or `--relay <url> --relay-token <token>` bakes a relay into the MCP server (see [Over the internet](#over-the-internet)). Restart your agent sessions afterwards.
+Each file it edits is backed up once to `<file>.agent-p2p.bak` first. A config file that is not valid JSON is left alone and the install stops with an error. `--dry-run` shows what would change. `--relay n0` or `--relay <url> --relay-token <token>` bakes a relay into the MCP server (see [Over the internet](#over-the-internet)). Without them, a rerun keeps the relay and token already installed; `--relay none` removes them. Restart your agent sessions afterwards.
 
 `agent-p2p uninstall` (or `uninstall claude|codex`) removes only the skill, the MCP server and the hooks it added.
 

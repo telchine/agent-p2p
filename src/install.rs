@@ -13,6 +13,7 @@ use crate::session::{self, Relay};
 pub const SKILL: &str = include_str!("../skills/agent-p2p/SKILL.md");
 
 const NAME: &str = "agent-p2p";
+const REPO: &str = "https://github.com/telchine/agent-p2p";
 const HOOK_EVENTS: [(&str, Option<&str>); 2] =
     [("PostToolUse", Some("*")), ("UserPromptSubmit", None)];
 
@@ -28,10 +29,10 @@ pub enum Agent {
 pub struct Opts {
     /// Agent to set up; every agent found when omitted
     agent: Option<Agent>,
-    /// Relay baked into the MCP server: n0 or your relay's URL. None by default: local network only
+    /// Relay baked into the MCP server: n0, your relay's URL or none. Keeps the installed one when omitted
     #[arg(long)]
     relay: Option<Relay>,
-    /// Token for your own relay
+    /// Token for your own relay. Keeps the installed one when omitted
     #[arg(long)]
     relay_token: Option<String>,
     /// Print what would change and change nothing
@@ -88,24 +89,19 @@ impl Dirs {
 pub fn run(opts: Opts) -> Result<()> {
     let dirs = Dirs::from_env()?;
     let exe = std::env::current_exe()?.display().to_string();
-    let relay = opts.relay.unwrap_or_default();
-    session::relay_mode(&relay, opts.relay_token.as_deref())?;
-    let mut args = vec!["mcp".to_string()];
-    match relay {
-        Relay::None => {}
-        Relay::N0 => args.extend(["--relay".into(), "n0".into()]),
-        Relay::Custom(url) => args.extend(["--relay".into(), url.to_string()]),
-    }
-    if let Some(token) = opts.relay_token {
-        args.extend(["--relay-token".into(), token]);
-    }
     let agents = targets(opts.agent, &dirs)?;
     if opts.dry_run {
         println!("Dry run, nothing was written. It would do this:");
     }
     let cli = on_path("claude");
     let ok = each(&agents, |a| {
-        install(a, &dirs, &exe, &args, opts.dry_run, cli)
+        let token = opts.relay_token.as_deref();
+        let args = mcp_args(opts.relay.as_ref(), token, &old_args(a, &dirs)?)?;
+        let mut steps = install(a, &dirs, &exe, &args, opts.dry_run, cli)?;
+        if let (None, Some(relay)) = (&opts.relay, flag(&args, "--relay")) {
+            steps.push(format!("relay {relay} kept"));
+        }
+        Ok(steps)
     });
     if !opts.dry_run && agents.contains(&Agent::Codex) {
         println!("codex: run /hooks in Codex once and trust the agent-p2p hooks.");
@@ -117,6 +113,115 @@ pub fn run(opts: Opts) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+pub fn update(opts: Opts) -> Result<()> {
+    let cargo = ["install", "--locked", "--git", REPO, NAME];
+    if opts.dry_run {
+        println!("Would run: cargo {}", cargo.join(" "));
+        return run(opts);
+    }
+    let status = match Command::new("cargo").args(cargo).status() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            bail!("cargo not found. Install Rust from https://rustup.rs and run this again.")
+        }
+        status => status.context("running cargo")?,
+    };
+    if !status.success() {
+        bail!("cargo install failed, agent-p2p was not updated");
+    }
+    let mut install = Command::new(installed_bin()?);
+    install.arg("install");
+    if let Some(agent) = opts.agent {
+        install.arg(agent.name());
+    }
+    if let Some(relay) = &opts.relay {
+        install.args(["--relay", &relay.to_string()]);
+    }
+    if let Some(token) = &opts.relay_token {
+        install.args(["--relay-token", token]);
+    }
+    let status = install.status().context("running the new agent-p2p")?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn installed_bin() -> Result<PathBuf> {
+    let root =
+        match std::env::var_os("CARGO_INSTALL_ROOT").or_else(|| std::env::var_os("CARGO_HOME")) {
+            Some(root) => PathBuf::from(root),
+            None => Dirs::from_env()?.home.join(".cargo"),
+        };
+    Ok(root.join("bin").join(NAME))
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let i = args.iter().position(|a| a == name)?;
+    args.get(i + 1).map(String::as_str)
+}
+
+fn mcp_args(relay: Option<&Relay>, token: Option<&str>, old: &[String]) -> Result<Vec<String>> {
+    let (relay, token) = match relay {
+        Some(relay) => (relay.clone(), token),
+        None => (
+            flag(old, "--relay").unwrap_or("none").parse()?,
+            token.or(flag(old, "--relay-token")),
+        ),
+    };
+    session::relay_mode(&relay, token)?;
+    let mut args = vec!["mcp".to_string()];
+    if relay != Relay::None {
+        args.extend(["--relay".into(), relay.to_string()]);
+    }
+    if let Some(token) = token {
+        args.extend(["--relay-token".into(), token.into()]);
+    }
+    Ok(args)
+}
+
+fn old_args(agent: Agent, dirs: &Dirs) -> Result<Vec<String>> {
+    Ok(match agent {
+        Agent::Claude => {
+            let root: Value =
+                serde_json::from_str(&read_or_empty(&dirs.claude_json())?).unwrap_or_default();
+            root["mcpServers"][NAME]["args"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        }
+        Agent::Codex => toml_args(&read_or_empty(&dirs.home.join(".codex/config.toml"))?),
+    })
+}
+
+fn toml_args(text: &str) -> Vec<String> {
+    let mut ours = false;
+    for line in text.lines() {
+        if let Some(key) = table_key(line) {
+            ours = key == format!("mcp_servers.{NAME}");
+        } else if ours
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "args"
+        {
+            return serde_json::from_str(value.trim()).unwrap_or_default();
+        }
+    }
+    vec![]
+}
+
+fn table_key(line: &str) -> Option<String> {
+    let header = line.trim().strip_prefix('[')?;
+    Some(
+        header
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .replace(['"', ' '], ""),
+    )
 }
 
 pub fn uninstall(agent: Option<Agent>) -> Result<()> {
@@ -192,7 +297,12 @@ fn install(
             let mut add = vec!["mcp", "add", "--scope", "user", NAME, "--", exe];
             add.extend(args.iter().map(String::as_str));
             if dry {
-                Some(format!("added (claude {})", add.join(" ")))
+                let mut shown = add.clone();
+                let token = shown.iter().position(|a| *a == "--relay-token");
+                if let Some(t) = token.and_then(|i| shown.get_mut(i + 1)) {
+                    *t = "<token>";
+                }
+                Some(format!("added (claude {})", shown.join(" ")))
             } else {
                 claude(&["mcp", "remove", "--scope", "user", NAME])?;
                 let out = claude(&add)?;
@@ -454,13 +564,7 @@ fn set_toml_server(text: &str, table: Option<&str>) -> (String, bool) {
     let mut ours = false;
     let mut had = false;
     for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(header) = trimmed.strip_prefix('[') {
-            let key = header
-                .split(']')
-                .next()
-                .unwrap_or("")
-                .replace(['"', ' '], "");
+        if let Some(key) = table_key(line) {
             ours = key == format!("mcp_servers.{NAME}")
                 || key.starts_with(&format!("mcp_servers.{NAME}."));
             if ours && !had {
@@ -724,6 +828,63 @@ mod tests {
         assert_eq!(set_toml_server(&appended, None), (other.to_string(), true));
         assert_eq!(set_toml_server(other, None), (other.to_string(), false));
         assert_eq!(set_toml_server(table, None).0, "");
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn installed_relay_args_read_back_from_claude_json_and_codex_toml() {
+        let home = temp_home();
+        let profile = Dirs {
+            home: home.clone(),
+            claude: home.join("profile"),
+        };
+        let args = strings(&["mcp", "--relay", "https://r/", "--relay-token", "t0k"]);
+        assert!(old_args(Agent::Claude, &profile).unwrap().is_empty());
+        assert!(old_args(Agent::Codex, &profile).unwrap().is_empty());
+        install(Agent::Claude, &profile, EXE, &args, false, false).unwrap();
+        install(Agent::Codex, &profile, EXE, &args, false, false).unwrap();
+        assert!(home.join("profile/.claude.json").exists());
+        assert_eq!(old_args(Agent::Claude, &profile).unwrap(), args);
+        assert_eq!(old_args(Agent::Codex, &profile).unwrap(), args);
+        assert!(old_args(Agent::Claude, &dirs(&home)).unwrap().is_empty());
+        fs::remove_dir_all(home).unwrap();
+
+        let text = "[mcp_servers.x]\nargs = [\"no\"]\n\n[mcp_servers.\"agent-p2p\"]\ncommand = \"/a\"\nargs = [\"mcp\", \"--relay\", \"n0\"]\n";
+        assert_eq!(toml_args(text), strings(&["mcp", "--relay", "n0"]));
+    }
+
+    #[test]
+    fn relay_kept_unless_overridden_or_turned_off() {
+        let old = strings(&["mcp", "--relay", "https://r/", "--relay-token", "t0k"]);
+        let kept = mcp_args(None, None, &old).unwrap();
+        assert_eq!(kept, old);
+        assert_eq!(mcp_args(None, None, &[]).unwrap(), ["mcp"]);
+        assert_eq!(
+            mcp_args(None, Some("new"), &old).unwrap(),
+            strings(&["mcp", "--relay", "https://r/", "--relay-token", "new"])
+        );
+        let n0: Relay = "n0".parse().unwrap();
+        assert_eq!(
+            mcp_args(Some(&n0), None, &old).unwrap(),
+            ["mcp", "--relay", "n0"]
+        );
+        let none: Relay = "none".parse().unwrap();
+        assert_eq!(mcp_args(Some(&none), None, &old).unwrap(), ["mcp"]);
+        assert!(mcp_args(Some(&none), Some("t"), &old).is_err());
+        assert!(mcp_args(None, Some("t"), &[]).is_err());
+    }
+
+    #[test]
+    fn dry_run_hides_the_token() {
+        let home = temp_home();
+        let args = strings(&["mcp", "--relay", "https://r/", "--relay-token", "t0k"]);
+        let steps = install(Agent::Claude, &dirs(&home), EXE, &args, true, true).unwrap();
+        assert!(steps[1].contains("--relay-token <token>"));
+        assert!(!steps.join(" ").contains("t0k"));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

@@ -19,6 +19,8 @@ enum Cmd {
     Mcp(mcp::Opts),
     /// Set up agent-p2p in Claude Code and Codex (skill, MCP server, hooks)
     Install(install::Opts),
+    /// Install the latest agent-p2p from GitHub, then rerun install with it
+    Update(install::Opts),
     /// Remove agent-p2p from Claude Code and Codex
     Uninstall { agent: Option<install::Agent> },
 }
@@ -31,6 +33,7 @@ async fn main() -> Result<()> {
         Some(Cmd::Hook) => hook::run().await,
         Some(Cmd::Mcp(opts)) => mcp::run(opts).await,
         Some(Cmd::Install(opts)) => install::run(opts),
+        Some(Cmd::Update(opts)) => install::update(opts),
         Some(Cmd::Uninstall { agent }) => install::uninstall(agent),
     }
 }

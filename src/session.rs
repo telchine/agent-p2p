@@ -58,6 +58,16 @@ impl FromStr for Relay {
     }
 }
 
+impl std::fmt::Display for Relay {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Relay::None => f.write_str("none"),
+            Relay::N0 => f.write_str("n0"),
+            Relay::Custom(url) => write!(f, "{url}"),
+        }
+    }
+}
+
 pub fn relay_mode(relay: &Relay, token: Option<&str>) -> Result<RelayMode> {
     Ok(match (relay, token) {
         (Relay::Custom(url), token) => {

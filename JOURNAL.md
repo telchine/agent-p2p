@@ -2,6 +2,19 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-11: agent-p2p update
+
+Done:
+- `agent-p2p update` runs `cargo install --locked --git https://github.com/telchine/agent-p2p agent-p2p`, then runs the new binary's `install` with the same arguments, so the new install logic applies. It finds the binary in `CARGO_INSTALL_ROOT`, else `CARGO_HOME`, else `~/.cargo`, then `bin/`. Missing cargo points to rustup. `--dry-run` prints the cargo command and runs the current binary's install as a dry run.
+- `install` without `--relay`/`--relay-token` now keeps what each agent has installed: it reads the args back from `mcpServers.agent-p2p` in `.claude.json` (the file `claude mcp add --scope user` writes too, so no parsing of `claude mcp get` output; `CLAUDE_CONFIG_DIR` respected as before) and from the `args` line of the Codex table. `--relay` alone replaces both relay and token; `--relay-token` alone keeps the relay; `--relay none` drops both. Before, a bare rerun silently dropped a configured relay.
+- The dry-run `claude mcp add` line shows `<token>` in place of the token.
+
+Decided:
+- `--locked`: Cargo.lock is committed and `cargo install --locked --git` of main built and installed into a temp root, so update builds exactly the tested dependency set.
+
+Open:
+- `install.root` in cargo's config.toml is not read; such setups would run the old binary's path. A Codex `args` line written by hand in a form other than a one-line JSON-style array is not read back, so its relay would be dropped.
+
 ## 2026-12-11: Cloudflare relay review fixes
 
 Done:
