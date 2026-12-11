@@ -1,0 +1,33 @@
+[package]
+name = "agent-p2p-relay-worker"
+version = "0.0.0"
+edition = "2024"
+description = "iroh relay as a Cloudflare Worker and Durable Object"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+blake3 = "1.8.9"
+iroh-base = { version = "~1.6", default-features = false, features = ["key"] }
+iroh-relay = { version = "~1.6", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+worker = "0.9"
+
+[dev-dependencies]
+postcard = { version = "1", features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+
+[profile.release]
+lto = true
+opt-level = "z"
+codegen-units = 1

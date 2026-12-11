@@ -1,2 +1,6 @@
 /target
 .DS_Store
+/relay-worker/target
+/relay-worker/build
+/relay-worker/.wrangler
+/relay-worker/.dev.vars
