@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde_json::{Map, Value, json};
 
+use crate::session::{self, Relay};
+
 pub const SKILL: &str = include_str!("../skills/agent-p2p/SKILL.md");
 
 const NAME: &str = "agent-p2p";
@@ -26,11 +28,11 @@ pub enum Agent {
 pub struct Opts {
     /// Agent to set up; every agent found when omitted
     agent: Option<Agent>,
-    /// Self-hosted iroh relay URL for the MCP server
+    /// Relay baked into the MCP server: n0 or your relay's URL. None by default: local network only
     #[arg(long)]
-    relay: Option<String>,
-    /// Token for the self-hosted relay
-    #[arg(long, requires = "relay")]
+    relay: Option<Relay>,
+    /// Token for your own relay
+    #[arg(long)]
     relay_token: Option<String>,
     /// Print what would change and change nothing
     #[arg(long)]
@@ -86,9 +88,13 @@ impl Dirs {
 pub fn run(opts: Opts) -> Result<()> {
     let dirs = Dirs::from_env()?;
     let exe = std::env::current_exe()?.display().to_string();
+    let relay = opts.relay.unwrap_or_default();
+    session::relay_mode(&relay, opts.relay_token.as_deref())?;
     let mut args = vec!["mcp".to_string()];
-    if let Some(relay) = opts.relay {
-        args.extend(["--relay".into(), relay]);
+    match relay {
+        Relay::None => {}
+        Relay::N0 => args.extend(["--relay".into(), "n0".into()]),
+        Relay::Custom(url) => args.extend(["--relay".into(), url.to_string()]),
     }
     if let Some(token) = opts.relay_token {
         args.extend(["--relay-token".into(), token]);

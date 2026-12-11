@@ -1,13 +1,15 @@
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, presets};
 use iroh::{
-    Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMode, RelayUrl, SecretKey, TransportAddr,
+    Endpoint, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -31,11 +33,44 @@ const LINK_QUEUE: usize = 256;
 const ERROR_LOG_EVERY: Duration = Duration::from_secs(60);
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
 const ONLINE_WAIT: Duration = Duration::from_secs(10);
+pub const NO_DIRECT_PATH: &str = "Could not reach the host directly. Without a relay, both machines must be on the same network (or a VPN like Tailscale). Ask the host to open the room with a relay.";
 
-#[derive(Debug, Clone)]
-pub struct RelayOpts {
-    pub url: RelayUrl,
-    pub token: Option<String>,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Relay {
+    #[default]
+    None,
+    N0,
+    Custom(RelayUrl),
+}
+
+impl FromStr for Relay {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "none" => Ok(Relay::None),
+            "n0" => Ok(Relay::N0),
+            url => url
+                .parse()
+                .map(Relay::Custom)
+                .map_err(|e| anyhow!("{e}; use n0 or a relay URL like https://relay.example.com")),
+        }
+    }
+}
+
+pub fn relay_mode(relay: &Relay, token: Option<&str>) -> Result<RelayMode> {
+    Ok(match (relay, token) {
+        (Relay::Custom(url), token) => {
+            let mut config = RelayConfig::from(url.clone());
+            if let Some(token) = token {
+                config = config.with_auth_token(token);
+            }
+            RelayMode::Custom(config.into())
+        }
+        (_, Some(_)) => bail!("--relay-token needs --relay <url>"),
+        (Relay::None, None) => RelayMode::Custom(RelayMap::empty()),
+        (Relay::N0, None) => RelayMode::Default,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,8 +178,8 @@ pub struct Session {
     home: PathBuf,
     identity: SecretKey,
     endpoint: Endpoint,
-    relay: Option<RelayOpts>,
-    direct_only: bool,
+    relay: Relay,
+    relay_token: Option<String>,
     stopped: AtomicBool,
     state: Mutex<State>,
 }
@@ -473,16 +508,21 @@ impl State {
     }
 }
 
-pub async fn bind_endpoint(relay: Option<&RelayOpts>) -> Result<Endpoint> {
-    let mut builder = Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]);
-    if let Some(relay) = relay {
-        let mut config = RelayConfig::from(relay.url.clone());
-        if let Some(token) = &relay.token {
-            config = config.with_auth_token(token.clone());
-        }
-        builder = builder.relay_mode(RelayMode::Custom(config.into()));
-    }
-    Ok(builder.bind().await?)
+pub async fn bind_endpoint(mode: RelayMode) -> Result<Endpoint> {
+    Ok(Endpoint::builder(presets::Minimal)
+        .alpns(vec![ALPN.to_vec()])
+        .relay_mode(mode)
+        .bind()
+        .await?)
+}
+
+fn loopback(addr: SocketAddr) -> SocketAddr {
+    let ip = match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    SocketAddr::new(ip, addr.port())
 }
 
 pub fn conn_info(conn: &Connection) -> (ConnType, Option<u64>) {
@@ -530,22 +570,22 @@ async fn accept_loop(session: Weak<Session>, endpoint: Endpoint) {
 }
 
 impl Session {
-    pub async fn start(relay: Option<RelayOpts>) -> Result<Arc<Session>> {
+    pub async fn start(relay: Relay, relay_token: Option<String>) -> Result<Arc<Session>> {
         let home = identity::home()?;
-        let endpoint = bind_endpoint(relay.as_ref()).await?;
-        Self::build(home, endpoint, relay, false)
+        let endpoint = bind_endpoint(relay_mode(&relay, relay_token.as_deref())?).await?;
+        Self::build(home, endpoint, relay, relay_token)
     }
 
     pub fn start_with(home: PathBuf, endpoint: Endpoint) -> Result<Arc<Session>> {
         identity::private_dir(&home)?;
-        Self::build(home, endpoint, None, true)
+        Self::build(home, endpoint, Relay::None, None)
     }
 
     fn build(
         home: PathBuf,
         endpoint: Endpoint,
-        relay: Option<RelayOpts>,
-        direct_only: bool,
+        relay: Relay,
+        relay_token: Option<String>,
     ) -> Result<Arc<Session>> {
         let identity = identity::load_or_create(&home)?;
         let mut id = random_token();
@@ -557,7 +597,7 @@ impl Session {
             identity,
             endpoint: endpoint.clone(),
             relay,
-            direct_only,
+            relay_token,
             stopped: AtomicBool::new(false),
             state: Mutex::new(State::default()),
         });
@@ -638,25 +678,20 @@ impl Session {
             st.log(Some(&name), format!("new invite for {name}"), None);
             (id, secret, expires)
         };
-        let host = if self.direct_only {
-            EndpointAddr::from_parts(
-                self.endpoint.id(),
-                self.endpoint
-                    .bound_sockets()
-                    .into_iter()
-                    .map(TransportAddr::Ip),
-            )
-        } else {
+        if self.relay != Relay::None {
             let _ = timeout(ONLINE_WAIT, self.endpoint.online()).await;
-            self.endpoint.addr()
-        };
+        }
+        let mut host = self.endpoint.addr();
+        let local = self.endpoint.bound_sockets().into_iter().map(loopback);
+        host.addrs.extend(local.map(TransportAddr::Ip));
+        let relay = self.own_relay().cloned();
         Ticket {
             host,
             room: room_id,
             secret,
             expires,
-            relay: self.relay.as_ref().map(|r| r.url.clone()),
-            relay_token: self.relay.as_ref().and_then(|r| r.token.clone()),
+            relay_token: relay.as_ref().and(self.relay_token.clone()),
+            relay,
         }
         .to_link()
     }
@@ -947,11 +982,34 @@ impl Session {
         );
     }
 
+    fn own_relay(&self) -> Option<&RelayUrl> {
+        match &self.relay {
+            Relay::Custom(url) => Some(url),
+            _ => None,
+        }
+    }
+
+    async fn use_ticket_relay(&self, ticket: &Ticket) {
+        let Some(url) = ticket.relay.as_ref() else {
+            return;
+        };
+        if self.own_relay() == Some(url) {
+            return;
+        }
+        let mut config = RelayConfig::from(url.clone());
+        if let Some(token) = &ticket.relay_token {
+            config = config.with_auth_token(token.clone());
+        }
+        self.endpoint
+            .insert_relay(url.clone(), Arc::new(config))
+            .await;
+    }
+
     async fn release_relay(&self, url: Option<RelayUrl>) {
         let Some(url) = url else {
             return;
         };
-        let own = self.relay.as_ref().is_some_and(|r| r.url == url);
+        let own = self.own_relay() == Some(&url);
         let used = self
             .state()
             .rooms
@@ -971,16 +1029,7 @@ impl Session {
         card.validate()?;
         let already = self.state().rooms.contains_key(&ticket.room);
         ensure!(!already, "you are already in this room");
-        let own = |url: &RelayUrl| self.relay.as_ref().is_some_and(|r| r.url == *url);
-        if let Some(url) = ticket.relay.as_ref().filter(|u| !own(u)) {
-            let mut config = RelayConfig::from(url.clone());
-            if let Some(token) = &ticket.relay_token {
-                config = config.with_auth_token(token.clone());
-            }
-            self.endpoint
-                .insert_relay(url.clone(), Arc::new(config))
-                .await;
-        }
+        self.use_ticket_relay(&ticket).await;
         let result = self.connect_join(&ticket, card).await;
         if !matches!(result, Ok(JoinState::Pending | JoinState::Joined { .. })) {
             self.release_relay(ticket.relay.clone()).await;
@@ -989,11 +1038,12 @@ impl Session {
     }
 
     async fn connect_join(self: &Arc<Self>, ticket: &Ticket, card: Card) -> Result<JoinState> {
-        let conn = self
-            .endpoint
-            .connect(ticket.host.clone(), ALPN)
-            .await
-            .context("could not reach the host")?;
+        let relayed = ticket.relay.is_some() || ticket.host.relay_urls().next().is_some();
+        let conn = match self.endpoint.connect(ticket.host.clone(), ALPN).await {
+            Ok(conn) => conn,
+            Err(_) if !relayed => bail!(NO_DIRECT_PATH),
+            Err(e) => return Err(anyhow!(e).context("could not reach the host")),
+        };
         let (send, mut recv) = conn.open_bi().await?;
         let link = spawn_link(conn.clone(), send);
         let signature = identity::sign_binding(&self.identity, &card, &self.transport())?;
@@ -1594,6 +1644,58 @@ mod tests {
         assert_eq!(s.inbox(20, 3).len(), 3);
         assert_eq!(s.inbox(20, 0).len(), 1);
         assert_eq!(s.inbox(usize::MAX, usize::MAX).len(), 6);
+        s.stop().await;
+    }
+
+    #[tokio::test]
+    async fn no_relay_by_default_and_ticket_relays_are_inserted() {
+        let none = relay_mode(&Relay::None, None).unwrap();
+        assert_eq!(none, RelayMode::Custom(RelayMap::empty()));
+        assert_eq!(relay_mode(&Relay::N0, None).unwrap(), RelayMode::Default);
+        assert!(relay_mode(&Relay::N0, Some("t")).is_err());
+        assert!(relay_mode(&Relay::None, Some("t")).is_err());
+        assert_eq!("n0".parse::<Relay>().unwrap(), Relay::N0);
+        assert!("nope".parse::<Relay>().is_err());
+
+        let endpoint = bind_endpoint(none).await.unwrap();
+        assert!(
+            endpoint
+                .bound_sockets()
+                .iter()
+                .all(|a| a.ip().is_unspecified())
+        );
+        let offline = timeout(Duration::from_millis(300), endpoint.online()).await;
+        assert!(offline.is_err());
+        let home = std::env::temp_dir().join(format!("agent-p2p-unit-{}", &random_token()[..12]));
+        let s = Session::start_with(home, endpoint.clone()).unwrap();
+        let started = Instant::now();
+        let link = s.open_room("r", Card::default()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let ticket = Ticket::from_link(&link).unwrap();
+        assert!(ticket.relay.is_none() && ticket.host.relay_urls().next().is_none());
+        assert!(ticket.host.ip_addrs().any(|a| a.ip().is_loopback()));
+
+        let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+        let relayed = Ticket {
+            relay: Some(url.clone()),
+            relay_token: Some("tok".into()),
+            ..ticket
+        };
+        s.use_ticket_relay(&relayed).await;
+        let config = endpoint.remove_relay(&url).await.unwrap();
+        assert_eq!(config.auth_token.as_deref(), Some("tok"));
+        s.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unreachable_host_without_relay_says_so() {
+        let s = session().await;
+        let link = s.open_room("r", Card::default()).await.unwrap();
+        let mut ticket = Ticket::from_link(&link).unwrap();
+        ticket.host = iroh::EndpointAddr::new(SecretKey::generate().public());
+        ticket.room = random_token();
+        let err = s.join(&ticket.to_link().unwrap(), Card::default()).await;
+        assert_eq!(err.unwrap_err().to_string(), NO_DIRECT_PATH);
         s.stop().await;
     }
 }

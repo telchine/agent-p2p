@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Args;
-use iroh::RelayUrl;
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -14,20 +13,15 @@ use serde::Deserialize;
 
 use crate::ctl;
 use crate::proto::{Card, Link, Msg, MsgKind};
-use crate::session::{RelayOpts, Role, Session};
+use crate::session::{Relay, Role, Session};
 
 #[derive(Debug, Args)]
 pub struct Opts {
-    /// Self-hosted iroh relay URL
-    #[arg(long, env = "AGENT_P2P_RELAY")]
-    pub relay: Option<RelayUrl>,
-    /// Token for the self-hosted relay
-    #[arg(
-        long,
-        env = "AGENT_P2P_RELAY_TOKEN",
-        requires = "relay",
-        hide_env_values = true
-    )]
+    /// Relay for peers outside your network: n0 (n0's public relays) or your relay's URL. None by default: local network only
+    #[arg(long, env = "AGENT_P2P_RELAY", default_value = "none")]
+    pub relay: Relay,
+    /// Token for your own relay
+    #[arg(long, env = "AGENT_P2P_RELAY_TOKEN", hide_env_values = true)]
     pub relay_token: Option<String>,
 }
 
@@ -270,11 +264,7 @@ impl ServerHandler for Server {
 }
 
 pub async fn run(opts: Opts) -> Result<()> {
-    let relay = opts.relay.map(|url| RelayOpts {
-        url,
-        token: opts.relay_token,
-    });
-    let session = Session::start(relay).await?;
+    let session = Session::start(opts.relay, opts.relay_token).await?;
     let ctl_task = tokio::spawn(ctl::serve(session.clone()));
     let result: Result<()> = async {
         let service = Server::new(session.clone())
