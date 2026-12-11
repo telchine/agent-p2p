@@ -6,6 +6,11 @@ use crate::proto::{self, Action, KEY_LEN, Key};
 
 // ponytail: attachments cap at 16 KiB, so EndpointGone reaches at most this many peers per client
 const MAX_SENT_TO: usize = 256;
+// ponytail: one DO holds every socket, shard by key past this
+const MAX_SOCKETS: usize = 256;
+const HANDSHAKE_MS: u64 = 10_000;
+const RATE_WINDOW_MS: u64 = 10_000;
+const RATE_LIMIT: u32 = 10_000;
 
 #[derive(Serialize, Deserialize)]
 struct Conn {
@@ -16,6 +21,20 @@ struct Conn {
     #[serde(with = "serde_bytes")]
     sent_to: Vec<u8>,
     v2: bool,
+    opened: u64,
+    window: u64,
+    count: u32,
+}
+
+#[derive(Deserialize)]
+struct Head {
+    #[serde(with = "serde_bytes")]
+    key: Vec<u8>,
+    opened: u64,
+}
+
+fn head(ws: &WebSocket) -> Option<Head> {
+    ws.deserialize_attachment().ok().flatten()
 }
 
 fn conn(ws: &WebSocket) -> Option<Conn> {
@@ -55,13 +74,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         "healthz" => Response::ok(r#"{"status":"ok"}"#),
         "relay" => {
             let expected = env.secret("RELAY_TOKEN").ok().map(|s| s.to_string());
-            let url = req.url()?;
-            let query = url
-                .query_pairs()
-                .find(|(k, _)| k == "token")
-                .map(|(_, v)| v.into_owned());
             let auth = header(&req, "Authorization")?;
-            if !proto::authorized(expected.as_deref(), auth.as_deref(), query.as_deref()) {
+            if !proto::authorized(expected.as_deref(), auth.as_deref()) {
                 return Response::error("unauthorized", 401);
             }
             // ponytail: one DO for all clients, shard by key if needed
@@ -86,7 +100,7 @@ impl Relay {
         self.state
             .get_websockets()
             .into_iter()
-            .find(|ws| conn(ws).is_some_and(|c| c.key == key))
+            .find(|ws| head(ws).is_some_and(|h| h.key == key))
     }
 
     fn authenticate(&self, ws: &WebSocket, mut conn: Conn, msg: &[u8]) -> Result<()> {
@@ -145,6 +159,19 @@ impl DurableObject for Relay {
         let Some(version) = proto::select_version(&offered) else {
             return Response::error("unsupported relay protocol", 426);
         };
+        let now = Date::now().as_millis();
+        let mut open = 0;
+        for ws in self.state.get_websockets() {
+            match head(&ws) {
+                Some(h) if h.key.is_empty() && now.saturating_sub(h.opened) > HANDSHAKE_MS => {
+                    let _ = close(&ws, 1008, "handshake timeout");
+                }
+                _ => open += 1,
+            }
+        }
+        if open >= MAX_SOCKETS {
+            return Response::error("relay full", 503);
+        }
         let mut challenge = [0u8; 16];
         getrandom::fill(&mut challenge).map_err(|e| Error::RustError(e.to_string()))?;
         let pair = WebSocketPair::new()?;
@@ -154,6 +181,9 @@ impl DurableObject for Relay {
             key: vec![],
             sent_to: vec![],
             v2: version == ProtocolVersion::V2,
+            opened: now,
+            window: now,
+            count: 0,
         })?;
         pair.server.send_with_bytes(proto::challenge(&challenge))?;
         let mut res = Response::from_websocket(pair.client)?;
@@ -173,6 +203,16 @@ impl DurableObject for Relay {
         if msg.len() > proto::MAX_PACKET_SIZE {
             return close(&ws, 1009, "frame too large");
         }
+        let now = Date::now().as_millis();
+        if now.saturating_sub(conn.window) > RATE_WINDOW_MS {
+            conn.window = now;
+            conn.count = 0;
+        }
+        conn.count += 1;
+        if conn.count > RATE_LIMIT {
+            return close(&ws, 1008, "rate limit");
+        }
+        ws.serialize_attachment(&conn)?;
         let Ok(src) = Key::try_from(conn.key.as_slice()) else {
             return self.authenticate(&ws, conn, &msg);
         };

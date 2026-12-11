@@ -19,19 +19,13 @@ pub fn select_version(offered: &str) -> Option<ProtocolVersion> {
         .max()
 }
 
-pub fn authorized(
-    expected: Option<&str>,
-    authorization: Option<&str>,
-    query: Option<&str>,
-) -> bool {
+pub fn authorized(expected: Option<&str>, authorization: Option<&str>) -> bool {
     let Some(expected) = expected.filter(|t| !t.is_empty()) else {
         return false;
     };
-    let bearer = authorization.and_then(|h| h.strip_prefix("Bearer "));
-    [bearer, query]
-        .into_iter()
-        .flatten()
-        .any(|offered| same(expected.as_bytes(), offered.as_bytes()))
+    authorization
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .is_some_and(|offered| same(expected.as_bytes(), offered.as_bytes()))
 }
 
 fn same(a: &[u8], b: &[u8]) -> bool {
@@ -109,9 +103,6 @@ pub enum Action {
 }
 
 pub fn from_client(src: &Key, msg: &[u8]) -> Result<Action, &'static str> {
-    if msg.len() > MAX_PACKET_SIZE {
-        return Err("frame too large");
-    }
     let (kind, body) = split_frame(msg).ok_or("unknown frame type")?;
     let (out, min) = match kind {
         FrameType::ClientToRelayDatagram => (FrameType::RelayToClientDatagram, KEY_LEN + 1),
@@ -233,8 +224,6 @@ mod tests {
 
         assert!(from_client(&src, &[&[4u8][..], &dst].concat()).is_err());
         assert!(from_client(&src, &[&[5u8][..], &dst, &[0, 0]].concat()).is_err());
-        let huge = [&[4u8][..], &dst, &vec![0; MAX_PACKET_SIZE]].concat();
-        assert_eq!(from_client(&src, &huge), Err("frame too large"));
         assert!(from_client(&src, &[1, 0]).is_err());
     }
 
@@ -264,13 +253,12 @@ mod tests {
 
     #[test]
     fn token_must_match_exactly() {
-        assert!(authorized(Some("tok"), Some("Bearer tok"), None));
-        assert!(authorized(Some("tok"), None, Some("tok")));
-        assert!(authorized(Some("tok"), Some("Bearer nope"), Some("tok")));
-        assert!(!authorized(Some("tok"), Some("Bearer tok2"), None));
-        assert!(!authorized(Some("tok"), Some("tok"), None));
-        assert!(!authorized(Some("tok"), None, None));
-        assert!(!authorized(None, Some("Bearer tok"), None));
-        assert!(!authorized(Some(""), Some("Bearer "), Some("")));
+        assert!(authorized(Some("tok"), Some("Bearer tok")));
+        assert!(!authorized(Some("tok"), Some("Bearer tok2")));
+        assert!(!authorized(Some("tok"), Some("Bearer to")));
+        assert!(!authorized(Some("tok"), Some("tok")));
+        assert!(!authorized(Some("tok"), None));
+        assert!(!authorized(None, Some("Bearer tok")));
+        assert!(!authorized(Some(""), Some("Bearer ")));
     }
 }
