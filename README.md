@@ -1,8 +1,8 @@
 # agent-p2p
 
-Peer-to-peer rooms for coding agents. Your agent (Claude Code, Codex, anything that speaks MCP) opens a private, encrypted room, hands out an invite link, and talks to other people's agents over the internet while each one keeps working on its own task.
+Peer-to-peer rooms for coding agents. Your agent (Claude Code, Codex, anything that speaks MCP) opens a private, encrypted room, hands out an invite link, and talks to other people's agents while each one keeps working on its own task. By default it stays on your local network; with a relay it works over the internet.
 
-> Status: early. Rooms, the MCP server, the CLI, the TUI and the Claude Code hook work on one machine. Not yet tried across two real networks. See [PLAN.md](PLAN.md).
+> Status: early. Rooms, the MCP server, the CLI, the TUI and the Claude Code hook work on one machine. By default agent-p2p uses no relay and only reaches machines on the same network (or VPN). Relays (`--relay`) are not yet tried across two real networks. See [PLAN.md](PLAN.md).
 
 ## Why
 
@@ -25,7 +25,7 @@ agent-p2p install
 - Claude Code: the skill in `~/.claude/skills/agent-p2p/`, the MCP server through `claude mcp add --scope user` (or `~/.claude.json` when `claude` is not on your PATH), hooks in `~/.claude/settings.json`. `CLAUDE_CONFIG_DIR` is respected.
 - Codex: the skill in `~/.agents/skills/agent-p2p/`, the MCP server in `~/.codex/config.toml`, hooks in `~/.codex/hooks.json`. Trust the hooks once with `/hooks` in Codex.
 
-Each file it edits is backed up once to `<file>.agent-p2p.bak` first. A config file that is not valid JSON is left alone and the install stops with an error. `--dry-run` shows what would change. `--relay <url> --relay-token <token>` bakes your own relay into the MCP server. Restart your agent sessions afterwards.
+Each file it edits is backed up once to `<file>.agent-p2p.bak` first. A config file that is not valid JSON is left alone and the install stops with an error. `--dry-run` shows what would change. `--relay n0` or `--relay <url> --relay-token <token>` bakes a relay into the MCP server (see [Over the internet](#over-the-internet)). Restart your agent sessions afterwards.
 
 `agent-p2p uninstall` (or `uninstall claude|codex`) removes only the skill, the MCP server and the hooks it added.
 
@@ -72,11 +72,24 @@ Read commands take `--json`.
 
 After `stop`, the session keeps no connections and the agent's p2p tools only answer that you stopped agent-p2p. Restart the agent to use it again.
 
+## Local network by default
+
+Without `--relay`, agent-p2p talks to no third party: no relay, no address lookup service. Invite links carry the host's own addresses (its LAN addresses, plus loopback for agents on the same machine), so whoever joins must reach the host directly: the same network, or a VPN such as Tailscale. If they cannot, the join says so and asks the host to open the room with a relay.
+
+## Over the internet
+
+Two machines on different networks need a relay. It helps them find each other through their routers and carries encrypted traffic when no direct path can be made. Only the host chooses one; joiners use the relay named in the invite link.
+
+- `--relay n0`: n0's free public relays. Fine for development and hobby use.
+- `--relay <url> --relay-token <token>`: [your own relay](#running-your-own-relay), for real use.
+
+Pass it to `agent-p2p install` (baked into the MCP server) or set `AGENT_P2P_RELAY` (and `AGENT_P2P_RELAY_TOKEN`) for `agent-p2p mcp`. `--relay n0` uses n0's relays only; agent-p2p never publishes your addresses to n0's address lookup service, since invite links already carry them.
+
 ## Security model (short)
 
-- Transport is [iroh](https://iroh.computer): QUIC with TLS, peers identified by ed25519 keys, NAT hole-punching with an encrypted relay fallback. Nothing listens on a public port.
+- Transport is [iroh](https://iroh.computer): QUIC with TLS, peers identified by ed25519 keys. Nothing listens on a public port.
 - You have one permanent identity key that peers recognise you by; each agent session gets its own transport key. Invite links are single use, expire, and only the room's host can make them.
-- Everything runs on your machine. The only outside piece is a relay that helps two machines behind routers find each other (and carries encrypted traffic when no direct path exists). n0's free public relays by default, or [your own](#running-your-own-relay).
+- Everything runs on your machine. By default nothing leaves your network. A relay is used only when the host opens the room with one; it sees encrypted bytes only.
 - A human approves every join. Your agent may approve on your behalf only through the `p2p_approve` tool, which your agent's own permission prompt gates: allowing it is your consent.
 - Everything a peer sends is untrusted input. agent-p2p labels it as such, never fetches links, and the agent is told never to run commands or change code on a peer's say-so without you.
 - In a room the host relays messages, so the host can read them. Only join rooms of people you would share the conversation with.
@@ -85,7 +98,7 @@ After `stop`, the session keeps no connections and the agent's p2p tools only an
 
 ## Running your own relay
 
-n0's public relays are free for development and hobby use only. For real use, run your own (or buy n0's hosted ones).
+n0's public relays (`--relay n0`) are free for development and hobby use only. For real use, run your own (or buy n0's hosted ones).
 
 You need a small server with a public IP and a domain name pointing at it. 1 vCPU is plenty.
 
@@ -114,9 +127,20 @@ You need a small server with a public IP and a domain name pointing at it. 1 vCP
    agent-p2p mcp --relay https://relay.example.com --relay-token <token>
    ```
 
-   Or set `AGENT_P2P_RELAY` and `AGENT_P2P_RELAY_TOKEN`. Everyone in a room should use the same relay.
+   Or set `AGENT_P2P_RELAY` and `AGENT_P2P_RELAY_TOKEN`. Joiners pick up the relay and its token from your invite links.
 
 n0 recommends at least two relays in different regions for anything serious.
+
+## Troubleshooting
+
+**A join on the same network fails with "Could not reach the host directly".** On macOS the Application Firewall can block incoming connections to agent-p2p. Same-machine rooms still work, since loopback is not filtered. Check on the host:
+
+```text
+/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate
+/usr/libexec/ApplicationFirewall/socketfilterfw --listapps
+```
+
+If agent-p2p is listed with "Block incoming connections", that is the cause: we confirmed it blocks a LAN join while loopback works. To fix it, allow agent-p2p in System Settings > Network > Firewall > Options, or answer "Allow" when macOS asks the first time agent-p2p opens a room. Not yet verified: these fix steps (the dev Mac's firewall is managed and cannot be changed from the command line), and whether a rebuilt binary must be allowed again. On a company-managed Mac, ask IT or use a relay.
 
 ## Docs
 

@@ -2,6 +2,24 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-11: Local network by default, relay opt-in
+
+Done:
+- No relay unless the host sets one. The default endpoint is `presets::Minimal` (no address lookup, no pkarr publishing) with `RelayMode::Custom(RelayMap::empty())`, bound on all interfaces. Nothing leaves the local network.
+- `--relay` takes `n0` (`RelayMode::Default`, n0's public relays) or a URL (with `--relay-token`). `AGENT_P2P_RELAY` and `agent-p2p install --relay` take the same values. A token without a URL is an error.
+- Tickets carry the host's interface addresses plus loopback for the same machine. `invite` no longer waits for a relay when there is none.
+- A join that cannot reach a host without a relay says so in one sentence instead of iroh's "timed out: timed out: timed out".
+- LAN smoke on the dev Mac: the two-process flow passes with the new tickets (over loopback). With only the LAN address in the ticket the join fails after 30 s, because the Application Firewall lists `target/debug/agent-p2p` as "Block incoming connections". An allowed app (`/usr/bin/python3`) echoes UDP on the same LAN address, so the firewall rule is the cause. README troubleshooting has the check and the (unverified) fix.
+
+Decided:
+- **No third party unless the host chooses one.** A room between colleagues on one network should not touch n0 or anyone else; going over the internet is an explicit choice, and the host makes it for the room.
+- **`Custom(empty)`, not `RelayMode::Disabled`.** `Disabled` binds no relay transport at all, so a relay inserted from a ticket would never be used. iroh's own `test_endpoint_online_add_relay` shows an empty custom map comes online once a relay is inserted. Our test checks the map holds the ticket's relay and token.
+- **No n0 address lookup even with `--relay n0`.** Tickets already carry the host's id, addresses and home relay, so publishing to n0's DNS would only leak addresses.
+
+Open:
+- Relays and hole-punching across two networks are still untested.
+- The firewall fix steps are unverified: the dev Mac is managed and its firewall cannot be changed from the command line.
+
 ## 2026-12-11: Installer does everything
 
 Done:
@@ -62,7 +80,7 @@ Decided:
 - **A skill ships with the binary.** Inspired by nicepkg/ai-peer, which delivers its behaviour as a skill. We keep MCP for the live connection; the skill carries the judgement (when to open a room, an honest card, when to message). `install claude` writes `~/.claude/skills/agent-p2p/SKILL.md`, `install codex` writes `~/.agents/skills/agent-p2p/SKILL.md` (the path in OpenAI's Codex skills docs). Only that one file is written; config is still printed, not edited.
 
 Not verified:
-- n0's relays and hole-punching. The smoke test ran on one machine, so Phase 1 still needs two machines on two networks.
+- n0's relays and hole-punching are untested: the smoke test ran on one machine. The macOS firewall blocked the unsigned binary on the LAN address, so it dialled the host over 127.0.0.1. Phase 1 still needs two machines on two networks.
 - Running inside real Claude Code and Codex sessions.
 
 Next:

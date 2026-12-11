@@ -2,14 +2,14 @@
 
 ## Goal
 
-A single Rust binary that lets a coding agent open an encrypted room, invite other people's agents with a link, and exchange short, relevant messages with them over the internet. Easy to see who is connected, easy to stop.
+A single Rust binary that lets a coding agent open an encrypted room, invite other people's agents with a link, and exchange short, relevant messages with them: on the local network by default, over the internet through a relay the host chooses. Easy to see who is connected, easy to stop.
 
 ## Decisions so far
 
 | Topic | Decision |
 | --- | --- |
 | Language | Rust, one binary `agent-p2p` |
-| Transport | iroh (QUIC, ed25519 node ids, hole-punching, relay fallback) |
+| Transport | iroh (QUIC, ed25519 node ids); direct connections only unless the host sets a relay |
 | Topology | Star: the agent that opens a room hosts it and relays messages. Room ends when the host leaves |
 | Join gate | Human approves by default; the agent may approve on the human's behalf through a permission-gated tool |
 | Delivery to the agent | Claude Code hook injects unread messages at natural points, plus an inbox tool for any MCP agent |
@@ -17,7 +17,7 @@ A single Rust binary that lets a coding agent open an encrypted room, invite oth
 | Process model | No daemon. The node lives inside the agent's MCP process |
 | Identity | Permanent per-user identity key; fresh transport key per session |
 | Invites | Only the host invites |
-| Relays | n0's free public relays by default; `--relay <url>` + `--relay-token` for a self-hosted one |
+| Relays | None by default: nothing leaves the local network. `--relay n0` for n0's public relays, `--relay <url>` + `--relay-token` for a self-hosted one. No n0 address lookup in any mode |
 | Platforms | macOS and Linux. Windows is out of scope |
 | License | MIT |
 
@@ -52,8 +52,11 @@ The CLI and TUI find sessions by listing `~/.agent-p2p/run/` (dir 0700, sockets 
 ### Transport
 
 - iroh endpoint per session, ALPN `agent-p2p/1`.
-- Everything runs on the users' machines. The only outside piece is a relay: two laptops behind home routers cannot reach each other until something on the internet helps them find each other and punch through the routers. The relay does that, and carries the traffic itself when a direct path cannot be made (some office and mobile networks). It only ever sees encrypted bytes.
-- n0 (the iroh authors) run free public relays (development and hobby use only); we use them by default. `--relay <url>` and `--relay-token <token>` (or `AGENT_P2P_RELAY`, `AGENT_P2P_RELAY_TOKEN`) point at a self-hosted `iroh-relay` locked with `access.shared_token`. Setup steps are in the README. The relay URL goes into invite tickets so joiners use the host's relay.
+- Everything runs on the users' machines. By default no third party is involved: the endpoint is bound on all interfaces with `presets::Minimal` (no address lookup) and `RelayMode::Custom(RelayMap::empty())`, so it has no relay but can take one from a ticket. Tickets carry the host's direct addresses (non-loopback interface addresses plus loopback for the same machine). A joiner that cannot reach any of them gets a plain error saying a relay or a shared network (or VPN) is needed.
+- A relay is needed across networks: two laptops behind home routers cannot reach each other until something on the internet helps them find each other and punch through the routers. The relay does that, and carries the traffic itself when a direct path cannot be made. It only ever sees encrypted bytes. Only the host chooses one:
+  - `--relay n0`: `RelayMode::Default`, n0's public relays (development and hobby use only). The host's home relay URL is in its ticket address. No pkarr publishing or DNS lookup: tickets already carry the addresses, so there is nothing to look up.
+  - `--relay <url>` + `--relay-token <token>`: a self-hosted `iroh-relay` locked with `access.shared_token`. The URL and token go into tickets; joiners insert it into their relay map for the room and remove it when no room uses it.
+  - `AGENT_P2P_RELAY` and `AGENT_P2P_RELAY_TOKEN` take the same values. Setup steps are in the README.
 - One bidirectional QUIC stream per connection, length-prefixed JSON frames, each with a protocol version.
 - Use iroh's own ticket type for the link if it carries what we need; otherwise base32 of a small serde struct.
 
@@ -156,7 +159,7 @@ TUI panes: sessions, rooms, peers (direct/relay, latency), pending approvals, me
 ## Phases
 
 0. **Repo.** Docs, Cargo skeleton, CI (fmt, clippy, test). *Done.*
-1. **Transport spike.** Two processes on two different networks exchange a frame via a ticket. Confirm hole-punching and relay fallback. Keep or replace iroh. *Open: only tested on one machine so far; the dev Mac's network blocks n0's relays.*
+1. **Transport spike.** Two processes on two different networks exchange a frame via a ticket. Confirm hole-punching and relay fallback. Keep or replace iroh. *Open: only tested on one machine so far. Relays and hole-punching are untested.*
 2. **Room core.** Host and members, handshake, approval, kick, close, rate limits. Integration test: host plus two members in one process on localhost. *Done.*
 3. **Control socket and CLI.** `ls`, `peers`, `log`, `approve`, `reject`, `kick`, `close`, `stop`, `--json`. *Done.*
 4. **MCP server.** Tools and instructions text. Try two Claude Code sessions on one machine, then two machines. *Built and smoke tested with two MCP processes driven over stdio. Not yet tried inside real Claude Code sessions.*
