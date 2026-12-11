@@ -2,6 +2,23 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-11: Installer does everything
+
+Done:
+- After hands-on use, printing a `claude mcp add` command and a hooks block to paste was too cumbersome, and a hand merge left `~/.claude/settings.json` invalid. `agent-p2p install` now does it all: skill, MCP server, hooks, for every agent it finds (or one named). Running it is the consent; there is no wizard.
+- Claude Code: `claude mcp remove` then `claude mcp add --scope user`, or `mcpServers` in `.claude.json` when `claude` is not on PATH. Hooks merged into `settings.json`. `CLAUDE_CONFIG_DIR` is respected (Orca profiles use it).
+- Codex: the `[mcp_servers.agent-p2p]` table in `config.toml` is replaced or appended as text; hooks merged into `hooks.json`.
+- `agent-p2p uninstall` removes only our skill, MCP entry and hook entries. `--dry-run`, `--relay`, `--relay-token` on install.
+
+Decided:
+- **A hook is ours when its command ends with `agent-p2p hook`.** Re-runs and earlier hand setups are not duplicated; a different binary path is updated in place.
+- **Invalid JSON is never touched.** The agent is skipped with the parse error and the command exits 1. Writes go through a temp file and rename; the first change backs the file up to `.agent-p2p.bak`.
+- **Codex MCP is edited as text, not with `codex mcp add`.** Codex is not installed on the dev Mac, so its CLI could not be checked; the text edit is tested.
+- **serde_json `preserve_order` feature**, so merged config files keep their key order. It pulls `indexmap`, already in the tree.
+
+Open:
+- The Codex side is tested on temp dirs only, not inside Codex.
+
 ## 2026-12-10: Review fixes
 
 Done:

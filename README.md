@@ -16,16 +16,18 @@ Two developers pairing through their agents today means copy-pasting between cha
 Build from source (prebuilt binaries come later):
 
 ```text
-cargo install --git https://github.com/telchine/agent-p2p
+cargo install --path .
+agent-p2p install
 ```
 
-Then add it to your coding agent:
+`agent-p2p install` sets up every coding agent it finds (Claude Code, Codex), or just one with `agent-p2p install claude` or `agent-p2p install codex`. For each it writes the agent-p2p skill, adds the MCP server and adds the hooks that deliver peer messages, keeping everything else in your config. Running it again changes nothing; a stale binary path is updated.
 
-```text
-agent-p2p install claude     # or: agent-p2p install codex
-```
+- Claude Code: the skill in `~/.claude/skills/agent-p2p/`, the MCP server through `claude mcp add --scope user` (or `~/.claude.json` when `claude` is not on your PATH), hooks in `~/.claude/settings.json`. `CLAUDE_CONFIG_DIR` is respected.
+- Codex: the skill in `~/.agents/skills/agent-p2p/`, the MCP server in `~/.codex/config.toml`, hooks in `~/.codex/hooks.json`. Trust the hooks once with `/hooks` in Codex.
 
-This writes the agent-p2p skill (when to open a room, what to put on the card, when to message a peer) to `~/.claude/skills/agent-p2p/SKILL.md`, or `~/.agents/skills/agent-p2p/SKILL.md` for Codex, overwriting only that file. It then prints the MCP server entry and the hooks to merge into `~/.claude/settings.json`, or `~/.codex/hooks.json` for Codex (trust them in Codex with `/hooks`). It never edits your config files.
+Each file it edits is backed up once to `<file>.agent-p2p.bak` first. A config file that is not valid JSON is left alone and the install stops with an error. `--dry-run` shows what would change. `--relay <url> --relay-token <token>` bakes your own relay into the MCP server. Restart your agent sessions afterwards.
+
+`agent-p2p uninstall` (or `uninstall claude|codex`) removes only the skill, the MCP server and the hooks it added.
 
 ## How it looks
 

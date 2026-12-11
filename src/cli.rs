@@ -11,7 +11,7 @@ use crate::identity;
 use crate::session::{LogEntry, Overview, PeerStatus, Role, clean, label, matches, short};
 
 pub const NO_SESSIONS: &str =
-    "No agent-p2p sessions. Load the MCP server in your coding agent (agent-p2p install claude).";
+    "No agent-p2p sessions. Load the MCP server in your coding agent (agent-p2p install).";
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {

@@ -17,8 +17,10 @@ enum Cmd {
     Hook,
     /// Run the node as an MCP server over stdio
     Mcp(mcp::Opts),
-    /// Add agent-p2p to a coding agent's config
-    Install { agent: install::Agent },
+    /// Set up agent-p2p in Claude Code and Codex (skill, MCP server, hooks)
+    Install(install::Opts),
+    /// Remove agent-p2p from Claude Code and Codex
+    Uninstall { agent: Option<install::Agent> },
 }
 
 #[tokio::main]
@@ -28,6 +30,7 @@ async fn main() -> Result<()> {
         Some(Cmd::Cli(cmd)) => cli::run(cmd).await,
         Some(Cmd::Hook) => hook::run().await,
         Some(Cmd::Mcp(opts)) => mcp::run(opts).await,
-        Some(Cmd::Install { agent }) => install::run(agent),
+        Some(Cmd::Install(opts)) => install::run(opts),
+        Some(Cmd::Uninstall { agent }) => install::uninstall(agent),
     }
 }
