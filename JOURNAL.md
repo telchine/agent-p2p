@@ -2,6 +2,17 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-11: Full-screen panes and readable sessions
+
+Done:
+- `Enter` or `z` shows the focused pane full screen (Sessions, Rooms, Peers, Pending, Log); `Tab` moves to the next pane full screen, `q`/`Esc` goes back with focus and selection kept. Actions work there as on the dashboard. The full-screen Peers pane wraps WORKING ON.
+- Panes with more rows than fit show `selected/total` in the bottom border. Table offsets are kept per pane between frames, so the view no longer resets each draw.
+- `Overview` gains `name` (the session's card name, from its rooms) and `cwd` (the session process's working directory), both `serde(default)`. The Sessions pane shows AGENT, DIR and ROOMS, plus PID and a short session id when wide or full screen.
+- The dashboard splits the capped top area so Rooms and Pending keep their rows when Sessions or Peers are long.
+
+Decided:
+- `cwd` instead of reading the agent process from the pid: the MCP session runs in the agent's working directory, so it costs one call and no platform code.
+
 ## 2026-12-11: TUI message log, help and responsive footer
 
 Done:

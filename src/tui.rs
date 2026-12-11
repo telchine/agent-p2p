@@ -26,6 +26,7 @@ type Hint = (&'static str, &'static str);
 const DASH_KEYS: &[Hint] = &[
     ("Tab", "pane"),
     ("j/k", "move"),
+    ("Enter", "zoom"),
     ("l", "log"),
     ("a", "approve"),
     ("R", "approve+remember"),
@@ -40,11 +41,23 @@ const DASH_KEYS: &[Hint] = &[
 const DASH_SHORT: &[Hint] = &[
     ("Tab", "pane"),
     ("j/k", "move"),
-    ("l", "log"),
-    ("a", "approve"),
+    ("Enter", "zoom"),
     ("?", "help"),
     ("q", "quit"),
 ];
+const ZOOM_KEYS: &[Hint] = &[
+    ("Tab", "next pane"),
+    ("j/k", "move"),
+    ("a", "approve"),
+    ("R", "approve+remember"),
+    ("r", "reject"),
+    ("K", "kick"),
+    ("c", "close room"),
+    ("x", "stop session"),
+    ("?", "help"),
+    ("q", "back"),
+];
+const ZOOM_SHORT: &[Hint] = &[("j/k", "move"), ("?", "help"), ("q", "back")];
 const LOG_KEYS: &[Hint] = &[
     ("j/k", "scroll"),
     ("PgUp/PgDn", "page"),
@@ -68,7 +81,8 @@ const HELP: &[(&str, &[Hint])] = &[
         &[
             ("Tab Shift-Tab", "next / previous pane"),
             ("j k Up Down", "move in the pane"),
-            ("l, Enter on log", "open the message log"),
+            ("Enter z", "full screen for the pane"),
+            ("l", "open the message log"),
             ("a", "approve the pending peer"),
             ("R", "approve and remember"),
             ("r", "reject"),
@@ -78,6 +92,14 @@ const HELP: &[(&str, &[Hint])] = &[
             ("/", "filter the log"),
             ("e", "show or hide events"),
             ("q Esc", "quit"),
+        ],
+    ),
+    (
+        "Full-screen pane",
+        &[
+            ("Tab Shift-Tab", "next / previous pane"),
+            ("a R r K c x", "act as on the dashboard"),
+            ("q Esc", "back to the dashboard"),
         ],
     ),
     (
@@ -153,12 +175,6 @@ const PANES: [Pane; 5] = [
     Pane::Log,
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
-    Dashboard,
-    Log,
-}
-
 enum Mode {
     Normal,
     Filter,
@@ -195,7 +211,8 @@ struct App {
     mode: Mode,
     filter: String,
     status: Option<(String, Instant)>,
-    view: View,
+    zoom: Option<Pane>,
+    offsets: [Cell<usize>; 5],
     help: bool,
     hide_events: bool,
     log_top: Option<usize>,
@@ -217,7 +234,8 @@ impl App {
             mode: Mode::Normal,
             filter: String::new(),
             status: None,
-            view: View::Dashboard,
+            zoom: None,
+            offsets: Default::default(),
             help: false,
             hide_events: false,
             log_top: None,
@@ -397,7 +415,7 @@ impl App {
                     self.hide_events = !self.hide_events;
                     false
                 }
-                _ if self.view == View::Log => {
+                _ if self.zoom == Some(Pane::Log) => {
                     self.on_log_key(key);
                     false
                 }
@@ -425,7 +443,7 @@ impl App {
         let page = height.saturating_sub(1).max(1);
         let top = match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
-                self.view = View::Dashboard;
+                self.zoom = None;
                 return;
             }
             KeyCode::Down | KeyCode::Char('j') => top + 1,
@@ -442,20 +460,32 @@ impl App {
         }
     }
 
-    fn open_log(&mut self) {
-        self.view = View::Log;
-        self.log_top = None;
-        self.unseen = false;
+    fn zoom_to(&mut self, pane: Pane) {
+        self.zoom = Some(pane);
+        if pane == Pane::Log {
+            self.log_top = None;
+            self.unseen = false;
+        }
     }
 
     async fn on_dashboard_key(&mut self, key: KeyEvent) -> bool {
         let pane = PANES.iter().position(|p| *p == self.focus).unwrap_or(0);
         match key.code {
+            KeyCode::Char('q') | KeyCode::Esc if self.zoom.is_some() => self.zoom = None,
             KeyCode::Char('q') | KeyCode::Esc => return true,
-            KeyCode::Tab => self.focus = PANES[(pane + 1) % PANES.len()],
-            KeyCode::BackTab => self.focus = PANES[(pane + PANES.len() - 1) % PANES.len()],
-            KeyCode::Char('l') => self.open_log(),
-            KeyCode::Enter if self.focus == Pane::Log => self.open_log(),
+            KeyCode::Tab | KeyCode::BackTab => {
+                let step = if key.code == KeyCode::Tab {
+                    1
+                } else {
+                    PANES.len() - 1
+                };
+                self.focus = PANES[(pane + step) % PANES.len()];
+                if self.zoom.is_some() {
+                    self.zoom_to(self.focus);
+                }
+            }
+            KeyCode::Char('l') => self.zoom_to(Pane::Log),
+            KeyCode::Enter | KeyCode::Char('z') => self.zoom_to(self.focus),
             KeyCode::Down | KeyCode::Char('j') => {
                 let last = self.pane_len(self.focus).saturating_sub(1);
                 self.sel[pane] = (self.sel[pane] + 1).min(last);
@@ -533,9 +563,13 @@ impl App {
         let [main, bottom] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
         frame.render_widget(footer, bottom);
-        match self.view {
-            View::Log => self.draw_log_view(frame, main),
-            View::Dashboard => self.draw_dashboard(frame, main),
+        match self.zoom {
+            None => self.draw_dashboard(frame, main),
+            Some(Pane::Log) => self.draw_log_view(frame, main),
+            Some(Pane::Sessions) => self.draw_sessions(frame, main),
+            Some(Pane::Rooms) => self.draw_rooms(frame, main),
+            Some(Pane::Peers) => self.draw_peers(frame, main),
+            Some(Pane::Pending) => self.draw_pending(frame, main),
         }
         if self.help {
             self.draw_help(frame, main);
@@ -562,10 +596,11 @@ impl App {
         if let Some((text, style)) = text {
             return Paragraph::new(text).style(style).wrap(Wrap { trim: false });
         }
-        let (full, compact) = match (self.help, self.view) {
+        let (full, compact) = match (self.help, self.zoom) {
             (true, _) => (HELP_KEYS, HELP_KEYS),
-            (_, View::Log) => (LOG_KEYS, LOG_SHORT),
-            (_, View::Dashboard) => (DASH_KEYS, DASH_SHORT),
+            (_, Some(Pane::Log)) => (LOG_KEYS, LOG_SHORT),
+            (_, Some(_)) => (ZOOM_KEYS, ZOOM_SHORT),
+            (_, None) => (DASH_KEYS, DASH_SHORT),
         };
         let mut lines = pack(full, width);
         if lines.len() > 2 {
@@ -598,10 +633,16 @@ impl App {
         self.draw_header(frame, header);
         let [left, right] =
             Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(top);
-        let [sessions, rooms] =
-            Layout::vertical([Constraint::Length(sessions_h), Constraint::Fill(1)]).areas(left);
-        let [peers, pending_area] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(pending_h)]).areas(right);
+        let [sessions, rooms] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(rooms_h.min(top_h / 2)),
+        ])
+        .areas(left);
+        let [peers, pending_area] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(pending_h.min(top_h / 2)),
+        ])
+        .areas(right);
         self.draw_sessions(frame, sessions);
         self.draw_rooms(frame, rooms);
         self.draw_peers(frame, peers);
@@ -772,7 +813,8 @@ impl App {
         area: Rect,
         pane: Pane,
         table: Table<'_>,
-        len: usize,
+        mut block: Block<'static>,
+        rows: &[usize],
     ) {
         let index = PANES.iter().position(|p| *p == pane).unwrap_or(0);
         let highlight = if self.focus == pane {
@@ -780,34 +822,56 @@ impl App {
         } else {
             Style::new().fg(Color::Cyan)
         };
-        let mut state = TableState::new().with_selected((len > 0).then_some(self.sel[index]));
-        frame.render_stateful_widget(table.row_highlight_style(highlight), area, &mut state);
+        let len = rows.len();
+        let sel = self.sel[index].min(len.saturating_sub(1));
+        if rows.iter().sum::<usize>() > usize::from(area.height.saturating_sub(3)) {
+            let count = format!(" {}/{len} ", sel + 1);
+            block = block.title_bottom(Line::from(count).right_aligned());
+        }
+        let mut state = TableState::new()
+            .with_offset(self.offsets[index].get())
+            .with_selected((len > 0).then_some(sel));
+        let table = table.block(block).row_highlight_style(highlight);
+        frame.render_stateful_widget(table, area, &mut state);
+        self.offsets[index].set(state.offset());
     }
 
     fn draw_sessions(&self, frame: &mut Frame, area: Rect) {
+        let ids = self.zoom == Some(Pane::Sessions) || area.width >= 60;
         let rows: Vec<Row> = self
             .sessions
             .iter()
             .map(|live| {
-                Row::new([
-                    short(&live.ov.session).to_string(),
-                    live.ov.pid.to_string(),
-                    live.ov.rooms.len().to_string(),
-                ])
+                let dir = Path::new(&live.ov.cwd)
+                    .file_name()
+                    .map_or("-".into(), |name| safe(&name.to_string_lossy()));
+                let name = match live.ov.name.as_str() {
+                    "" => "-".into(),
+                    name => safe(name),
+                };
+                let mut cells = vec![name, dir, live.ov.rooms.len().to_string()];
+                if ids {
+                    cells.push(live.ov.pid.to_string());
+                    cells.push(live.ov.session.chars().take(8).collect());
+                }
+                Row::new(cells)
             })
             .collect();
-        let len = rows.len();
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(12),
-                Constraint::Length(8),
-                Constraint::Min(5),
-            ],
-        )
-        .header(header(["SESSION", "PID", "ROOMS"]))
-        .block(self.block(" Sessions ".into(), Pane::Sessions));
-        self.render_table(frame, area, Pane::Sessions, table, len);
+        let heights = vec![1; rows.len()];
+        let mut widths = vec![
+            Constraint::Fill(1),
+            Constraint::Fill(1),
+            Constraint::Length(5),
+        ];
+        let mut titles = vec!["AGENT", "DIR", "ROOMS"];
+        if ids {
+            widths.extend([Constraint::Length(7), Constraint::Length(8)]);
+            titles.extend(["PID", "SESSION"]);
+        }
+        let table = Table::new(rows, widths)
+            .header(Row::new(titles).style(Style::new().add_modifier(Modifier::BOLD)));
+        let block = self.block(" Sessions ".into(), Pane::Sessions);
+        self.render_table(frame, area, Pane::Sessions, table, block, &heights);
     }
 
     fn draw_rooms(&self, frame: &mut Frame, area: Rect) {
@@ -824,23 +888,23 @@ impl App {
                     safe(&room.name),
                     role.to_string(),
                     room.peers.len().to_string(),
-                    short(&live.ov.session).to_string(),
+                    live.ov.session.chars().take(8).collect(),
                 ])
             })
             .collect();
-        let len = rows.len();
+        let heights = vec![1; rows.len()];
         let table = Table::new(
             rows,
             [
                 Constraint::Min(10),
                 Constraint::Length(8),
                 Constraint::Length(6),
-                Constraint::Length(12),
+                Constraint::Length(8),
             ],
         )
-        .header(header(["ROOM", "ROLE", "PEERS", "SESSION"]))
-        .block(self.block(" Rooms ".into(), Pane::Rooms));
-        self.render_table(frame, area, Pane::Rooms, table, len);
+        .header(header(["ROOM", "ROLE", "PEERS", "SESSION"]));
+        let block = self.block(" Rooms ".into(), Pane::Rooms);
+        self.render_table(frame, area, Pane::Rooms, table, block, &heights);
     }
 
     fn draw_peers(&self, frame: &mut Frame, area: Rect) {
@@ -854,18 +918,33 @@ impl App {
             block = block.title_bottom(" host relays messages and can read them ");
         }
         let peers = self.peers();
+        let wrap_at = (self.zoom == Some(Pane::Peers))
+            .then(|| usize::from(area.width.saturating_sub(49)).max(10));
+        let mut heights = Vec::new();
         let rows: Vec<Row> = peers
             .iter()
             .map(|peer| {
+                let working_on = safe(&peer.peer.card.working_on);
+                let working_on: Vec<Line> = match wrap_at {
+                    Some(width) => wrap(&working_on, width)
+                        .into_iter()
+                        .map(Line::from)
+                        .collect(),
+                    None => vec![Line::from(working_on)],
+                };
+                heights.push(working_on.len());
                 let row = Row::new([
-                    safe(&peer.peer.card.name),
-                    peer.status.as_str().to_string(),
-                    peer.conn.as_str().to_string(),
-                    peer.latency_ms
-                        .map(|ms| format!("{ms} ms"))
-                        .unwrap_or_else(|| "-".into()),
-                    safe(&peer.peer.card.working_on),
-                ]);
+                    Text::from(safe(&peer.peer.card.name)),
+                    Text::from(peer.status.as_str()),
+                    Text::from(peer.conn.as_str()),
+                    Text::from(
+                        peer.latency_ms
+                            .map(|ms| format!("{ms} ms"))
+                            .unwrap_or_else(|| "-".into()),
+                    ),
+                    Text::from(working_on),
+                ])
+                .height(heights.last().map_or(1, |h| *h as u16));
                 if peer.status == PeerStatus::Pending {
                     row.style(Style::new().fg(Color::Yellow))
                 } else {
@@ -883,9 +962,8 @@ impl App {
                 Constraint::Min(10),
             ],
         )
-        .header(header(["NAME", "STATUS", "CONN", "LATENCY", "WORKING ON"]))
-        .block(block);
-        self.render_table(frame, area, Pane::Peers, table, peers.len());
+        .header(header(["NAME", "STATUS", "CONN", "LATENCY", "WORKING ON"]));
+        self.render_table(frame, area, Pane::Peers, table, block, &heights);
     }
 
     fn draw_pending(&self, frame: &mut Frame, area: Rect) {
@@ -927,9 +1005,9 @@ impl App {
                 Constraint::Min(10),
             ],
         )
-        .header(header(["NAME", "ROOM", "HUMAN", "REPO"]))
-        .block(block);
-        self.render_table(frame, area, Pane::Pending, table, pending.len());
+        .header(header(["NAME", "ROOM", "HUMAN", "REPO"]));
+        let heights = vec![1; pending.len()];
+        self.render_table(frame, area, Pane::Pending, table, block, &heights);
     }
 }
 
@@ -951,6 +1029,42 @@ fn pack(hints: &[Hint], width: u16) -> Vec<Line<'static>> {
         if let Some(line) = lines.last_mut() {
             line.push_span(Span::from(format!(" {key}")).bold());
             line.push_span(Span::from(format!(" {what} ")).fg(Color::DarkGray));
+        }
+    }
+    lines
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let mut word = word;
+        loop {
+            let last = lines.len() - 1;
+            let line = &mut lines[last];
+            let used = line.chars().count();
+            let gap = usize::from(used > 0);
+            let len = word.chars().count();
+            if used + gap + len <= width {
+                if gap == 1 {
+                    line.push(' ');
+                }
+                line.push_str(word);
+                break;
+            }
+            if used > 0 {
+                lines.push(String::new());
+                continue;
+            }
+            let cut = word
+                .char_indices()
+                .nth(width)
+                .map_or(word.len(), |(i, _)| i);
+            line.push_str(&word[..cut]);
+            word = &word[cut..];
+            if word.is_empty() {
+                break;
+            }
+            lines.push(String::new());
         }
     }
     lines
@@ -1212,6 +1326,8 @@ mod tests {
                     ],
                 }],
                 unread: 2,
+                name: "Secretary Dih".into(),
+                cwd: "/Users/zaddy/code/agent-p2p".into(),
             },
         });
         let mut long = entry(
@@ -1277,7 +1393,7 @@ mod tests {
     #[test]
     fn log_view_wraps_and_strips_escapes() {
         let mut app = sample();
-        app.view = View::Log;
+        app.zoom = Some(Pane::Log);
         app.log_top = Some(0);
         app.add_log(&[entry(
             5,
@@ -1306,8 +1422,8 @@ mod tests {
     fn footer_and_help_fit_small_screens() {
         let mut app = sample();
         for (w, h) in [(120, 40), (80, 24), (50, 15), (40, 12), (10, 3), (1, 1)] {
-            for view in [View::Dashboard, View::Log] {
-                app.view = view;
+            for zoom in [None, Some(Pane::Log), Some(Pane::Peers)] {
+                app.zoom = zoom;
                 app.help = false;
                 render(&app, w, h);
                 app.help = true;
@@ -1315,11 +1431,75 @@ mod tests {
             }
         }
         app.help = false;
-        app.view = View::Dashboard;
+        app.zoom = None;
         let screen = render(&app, 50, 15);
-        assert!(screen.ends_with(" Tab pane  j/k move  l log  a approve  ? help\n q quit"));
+        assert!(screen.ends_with(" Tab pane  j/k move  Enter zoom  ? help  q quit"));
         app.help = true;
         let screen = render(&app, 50, 15);
         assert!(screen.contains("open the message log") && screen.contains("j for more"));
+    }
+
+    fn crowded() -> App {
+        let mut app = sample();
+        let working = "rewriting the token refresh path so expired sessions renew without a second login prompt, then the Word add-in";
+        if let Some(room) = app.sessions[0].ov.rooms.first_mut() {
+            room.peers = (0..15)
+                .map(|i| {
+                    let mut view = peer(
+                        &format!("peer-{i:02}"),
+                        &format!("t{i:02}"),
+                        PeerStatus::Active,
+                    );
+                    view.peer.card.working_on = working.into();
+                    view
+                })
+                .collect();
+        }
+        for i in 1..30 {
+            app.sessions.push(Live {
+                path: PathBuf::from(format!("/nonexistent/s{i}")),
+                ov: Overview {
+                    session: format!("{i:02}c0ffee00112233"),
+                    pid: 5000 + i,
+                    identity: String::new(),
+                    transport: String::new(),
+                    rooms: Vec::new(),
+                    unread: 0,
+                    name: format!("agent-{i:02}"),
+                    cwd: format!("/Users/zaddy/code/repo-{i:02}"),
+                },
+            });
+        }
+        app
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    #[tokio::test]
+    async fn long_lists_show_counts_and_zoom() {
+        let mut app = crowded();
+        let screen = render(&app, 120, 40);
+        assert!(screen.contains(" 1/30 "), "{screen}");
+        for _ in 0..20 {
+            app.on_key(press(KeyCode::Char('j'))).await;
+        }
+        let screen = render(&app, 120, 40);
+        assert!(screen.contains("agent-20") && screen.contains(" 21/30 "));
+        let offset = app.offsets[0].get();
+        app.on_key(press(KeyCode::Char('k'))).await;
+        render(&app, 120, 40);
+        assert_eq!(app.offsets[0].get(), offset);
+        app.on_key(press(KeyCode::Enter)).await;
+        assert!(app.zoom == Some(Pane::Sessions));
+        assert!(render(&app, 120, 40).contains("agent-29"));
+        assert!(!app.on_key(press(KeyCode::Esc)).await);
+        assert!(app.zoom.is_none() && app.focus == Pane::Sessions && app.sel[0] == 19);
+        app.focus = Pane::Peers;
+        app.on_key(press(KeyCode::Char('z'))).await;
+        let screen = render(&app, 120, 40);
+        assert!(screen.contains("rewriting the token refresh path so expired sessions"));
+        assert!(screen.contains("prompt, then the Word add-in"), "{screen}");
     }
 }

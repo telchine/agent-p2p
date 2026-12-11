@@ -141,6 +141,10 @@ pub struct Overview {
     pub transport: String,
     pub rooms: Vec<RoomView>,
     pub unread: usize,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub cwd: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1496,6 +1500,15 @@ impl Session {
             transport: self.transport(),
             rooms,
             unread: st.unread.len(),
+            name: st
+                .rooms
+                .values()
+                .map(|room| room.card.name.clone())
+                .find(|name| !name.is_empty())
+                .unwrap_or_default(),
+            cwd: std::env::current_dir()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default(),
         }
     }
 
