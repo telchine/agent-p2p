@@ -131,6 +131,31 @@ You need a small server with a public IP and a domain name pointing at it. 1 vCP
 
 n0 recommends at least two relays in different regions for anything serious.
 
+### On Cloudflare
+
+`relay-worker/` is an iroh relay written in Rust as a Cloudflare Worker with one Durable Object. It runs on your own Cloudflare account, free plan included, with no server to look after. You need Rust with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`) and Node for `npx wrangler`.
+
+```text
+cd relay-worker
+npx wrangler deploy                    # builds with worker-build, prints https://agent-p2p-relay.<you>.workers.dev
+npx wrangler secret put RELAY_TOKEN    # paste a long random token
+agent-p2p install --relay https://agent-p2p-relay.<you>.workers.dev --relay-token <token>
+```
+
+Without `RELAY_TOKEN` set, every relay connection is refused with 401. The token is accepted as `Authorization: Bearer <token>` or `?token=<token>` and compared in constant time. The probe paths (`/ping`, `/generate_204`, `/healthz`) stay open, because iroh's latency probe sends no token; they return nothing but an empty answer.
+
+To rotate the token, run `npx wrangler secret put RELAY_TOKEN` again. Invite links made with the old token stop working, so hand out new ones.
+
+What it sees: the public keys of connected endpoints and end-to-end encrypted QUIC packets, nothing else.
+
+Limits:
+
+- No UDP on Workers, so no QUIC address discovery. Peers still connect through the relay, but they do not learn their public addresses from it, so a direct path across two routers is less likely and traffic tends to stay on the relay (not yet measured).
+- One Durable Object carries every client, so one Cloudflare location relays everything. Fine for a team; shard by key if it ever is not.
+- Free plan (checked 2026-12-11 on Cloudflare's Durable Objects pricing page): 100,000 requests a day, where 20 incoming WebSocket messages count as one request, so about 2 million relayed packets a day. Outgoing messages are free and hibernated sockets cost no duration. Once the daily limit is hit, the relay fails until 00:00 UTC.
+- Local test: `printf 'RELAY_TOKEN=x\n' > .dev.vars && npx wrangler dev --port 8787`, then `cargo test --test cf_relay -- --ignored` from the repo root. `cargo test` inside `relay-worker/` runs the protocol unit tests.
+- Tried with `wrangler dev` on one machine only. Not yet tried on Cloudflare's edge or across two networks.
+
 ## Troubleshooting
 
 **A join on the same network fails with "Could not reach the host directly".** On macOS the Application Firewall can block incoming connections to agent-p2p. Same-machine rooms still work, since loopback is not filtered. Check on the host:

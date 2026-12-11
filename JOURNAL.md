@@ -2,6 +2,29 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-11: Cloudflare relay in Rust
+
+Done:
+- `relay-worker/`: the iroh relay protocol as a Cloudflare Worker plus one Durable Object, in Rust with workers-rs 0.9 (`worker-build` 0.9.0). Its own crate with an empty `[workspace]`, so the root build, clippy and tests do not touch wasm. No agent-p2p product code changed: `--relay <url> --relay-token <token>` works against it as is.
+- Worker: `/relay` needs `RELAY_TOKEN` as a Bearer header or `?token=`, compared in constant time; 401 otherwise, also when the secret is unset. `/ping`, `/generate_204` (with the `X-Iroh-Challenge` echo) and `/healthz` stay open. Every `/relay` upgrade goes to one Durable Object.
+- Durable Object: WebSocket hibernation (`accept_web_socket`, `websocket_message`, `websocket_close`, `websocket_error`, `serialize_attachment`). Each socket's attachment holds its challenge, its key once authenticated, its protocol version and the keys it sent to, so nothing lives only in memory. Peers are found by scanning `get_websockets()` (ponytail: fine for a team). Datagrams 4/5 become 6/7 with the source key, unknown keys are dropped, Ping gets Pong, frames over `MAX_PACKET_SIZE` close the socket, a new connection for a key sends v2 clients `Status(SameEndpointIdConnected)` and closes the old one, and a closing client sends `EndpointGone` to the peers it sent to.
+- Tests: 8 native unit tests in `relay-worker/` (frames against postcard encodings of mirror structs, signature check, rewrite, batch, ping, version choice, token). `tests/cf_relay.rs` is an ignored test that runs a room through `wrangler dev`.
+- Bundle: 589 KiB, 202 KiB gzipped (`wrangler deploy --dry-run`).
+
+Decided:
+- **Protocol v2 (v1 accepted), never v3.** v3 signs the relay URL into the handshake, and v2 avoids having to know the public URL. iroh 1.6 clients default to accepting v1 and up.
+- **Challenge handshake only.** The `x-iroh-relay-client-auth-v1` header binds to TLS keying material, which Cloudflare's TLS termination hides from the Worker, so it is ignored and the client always gets a challenge.
+- **Reuse from iroh-relay:** `protos::common::FrameType`, `http::ProtocolVersion` and `MAX_PACKET_SIZE`, plus iroh-base's `PublicKey::verify`. Everything else in `protos` that encodes or decodes is `pub(crate)` or behind the `server` feature (tokio, hyper), so the handshake (postcard) and datagram layouts are hand-written byte for byte from the 1.6.0 source and checked by unit tests and the end-to-end run.
+- **Probes stay open.** iroh's latency probe (`run_https_probe`) sends no token; gating it would break relay latency and home-relay choice. The probes reveal only that a relay is there.
+- **New crates, relay-worker only:** `worker`, `getrandom` (challenges), `serde_bytes` (compact attachments), `blake3`, `iroh-base`, `iroh-relay` (pinned `~1.6` to the source read). Dev only: `postcard`, `serde`.
+- **End-to-end:** both endpoints are built like `bind_endpoint` but with `clear_ip_transports()`, so the only path is the relay. The ticket carries no IP address, the harness adds the relay URL and token as `invite` does with `--relay`, and the join, approval and a message go through. Both sides report `ConnType::Relay`; `wrangler dev` logged two `101` upgrades. With a wrong token or no `wrangler dev` the same test fails at "the host reaches the relay".
+
+Proves: the Worker speaks iroh 1.6's relay protocol well enough for a room on one machine under `wrangler dev`, which emulates the Durable Object and hibernation locally.
+
+Open:
+- Not tried on Cloudflare's edge (real TLS, real hibernation, real limits) or across two networks. Relays in general are still untested across networks.
+- An unauthenticated socket that never answers the challenge stays open until the client goes away; there is no handshake timeout.
+
 ## 2026-12-11: Local network by default, relay opt-in
 
 Done:

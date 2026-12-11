@@ -56,6 +56,7 @@ The CLI and TUI find sessions by listing `~/.agent-p2p/run/` (dir 0700, sockets 
 - A relay is needed across networks: two laptops behind home routers cannot reach each other until something on the internet helps them find each other and punch through the routers. The relay does that, and carries the traffic itself when a direct path cannot be made. It only ever sees encrypted bytes. Only the host chooses one:
   - `--relay n0`: `RelayMode::Default`, n0's public relays (development and hobby use only). The host's home relay URL is in its ticket address. No pkarr publishing or DNS lookup: tickets already carry the addresses, so there is nothing to look up.
   - `--relay <url>` + `--relay-token <token>`: a self-hosted `iroh-relay` locked with `access.shared_token`. The URL and token go into tickets; joiners insert it into their relay map for the room and remove it when no room uses it.
+  - The self-hosted relay can also be `relay-worker/`: the iroh relay protocol (v1 and v2) in Rust as a Cloudflare Worker and one Durable Object with WebSocket hibernation, gated by a `RELAY_TOKEN` secret. No UDP there, so no QUIC address discovery. It is its own crate and not part of the main build.
   - `AGENT_P2P_RELAY` and `AGENT_P2P_RELAY_TOKEN` take the same values. Setup steps are in the README.
 - One bidirectional QUIC stream per connection, length-prefixed JSON frames, each with a protocol version.
 - Use iroh's own ticket type for the link if it carries what we need; otherwise base32 of a small serde struct.
@@ -159,7 +160,7 @@ TUI panes: sessions, rooms, peers (direct/relay, latency), pending approvals, me
 ## Phases
 
 0. **Repo.** Docs, Cargo skeleton, CI (fmt, clippy, test). *Done.*
-1. **Transport spike.** Two processes on two different networks exchange a frame via a ticket. Confirm hole-punching and relay fallback. Keep or replace iroh. *Open: only tested on one machine so far. Relays and hole-punching are untested.*
+1. **Transport spike.** Two processes on two different networks exchange a frame via a ticket. Confirm hole-punching and relay fallback. Keep or replace iroh. *Open: only tested on one machine so far. The Cloudflare relay carries a room under `wrangler dev`; relays across networks and hole-punching are untested.*
 2. **Room core.** Host and members, handshake, approval, kick, close, rate limits. Integration test: host plus two members in one process on localhost. *Done.*
 3. **Control socket and CLI.** `ls`, `peers`, `log`, `approve`, `reject`, `kick`, `close`, `stop`, `--json`. *Done.*
 4. **MCP server.** Tools and instructions text. Try two Claude Code sessions on one machine, then two machines. *Built and smoke tested with two MCP processes driven over stdio. Not yet tried inside real Claude Code sessions.*
