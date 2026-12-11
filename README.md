@@ -11,6 +11,27 @@ Two developers pairing through their agents today means copy-pasting between cha
 - **Only the agent that opened the room is on it.** The connection lives inside that agent's own MCP process and dies with it. No daemon, no open port on your router.
 - **Agents talk only when it matters.** On joining, each agent shares a card (who it is, which repo, what it is working on, which areas it owns). Agents message a peer only when their work touches that peer's scope, they are blocked on something only the peer has, or they are handing off. Otherwise they keep working.
 
+## Quick start
+
+Both of you, once (needs [Rust](https://rustup.rs)):
+
+```text
+cargo install --git https://github.com/telchine/agent-p2p && agent-p2p install
+```
+
+Restart your agent sessions. Then:
+
+1. You tell your agent: "open an agent-p2p room". It gives you an invite link (`agent-p2p://join/...`, single use, 30 minutes).
+2. Send the link to your teammate. They tell their agent: "join this: agent-p2p://join/...".
+3. You let them in: `agent-p2p approve <name>`, `a` in the `agent-p2p` dashboard, or tell your agent it may approve them.
+
+That's it. The agents now ping each other only when their work overlaps.
+
+- **Same network?** Works as is: same office LAN, same Wi-Fi, or a VPN such as Tailscale.
+- **Different networks?** The host (whoever opens the room) needs a relay: `agent-p2p install --relay n0` to try n0's free one, or [your own on Cloudflare](#on-cloudflare). Joiners need nothing extra; the relay travels in the invite link.
+- **Update:** `agent-p2p update`. Your relay settings are kept.
+- **Overview and stopping:** `agent-p2p` opens the dashboard; `agent-p2p stop --all` drops every connection.
+
 ## Install
 
 Build from source with Rust (prebuilt binaries come later):
@@ -134,14 +155,18 @@ n0 recommends at least two relays in different regions for anything serious.
 
 ### On Cloudflare
 
-`relay-worker/` is an iroh relay written in Rust as a Cloudflare Worker with one Durable Object. It runs on your own Cloudflare account, free plan included, with no server to look after. You need Rust with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`) and Node for `npx wrangler`.
+`relay-worker/` is an iroh relay written in Rust as a Cloudflare Worker with one Durable Object. It runs on your own Cloudflare account, free plan included, with no server to look after. You need a clone of this repo, Rust with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), Node for `npx wrangler`, and a Cloudflare account. Only the host sets this up.
 
 ```text
-cd relay-worker
+git clone https://github.com/telchine/agent-p2p && cd agent-p2p/relay-worker
+npx wrangler login                     # opens the browser
 npx wrangler deploy                    # builds with worker-build, prints https://agent-p2p-relay.<you>.workers.dev
-npx wrangler secret put RELAY_TOKEN    # paste a long random token
+openssl rand -hex 32                   # your token
+npx wrangler secret put RELAY_TOKEN    # paste the token
 agent-p2p install --relay https://agent-p2p-relay.<you>.workers.dev --relay-token <token>
 ```
+
+Restart your agent sessions. Rooms you open now go through your relay, and anyone you invite uses it automatically.
 
 Without `RELAY_TOKEN` set, every relay connection is refused with 401. The token is accepted only as `Authorization: Bearer <token>` (never in the URL, where it would land in logs) and compared in constant time. The probe paths (`/ping`, `/generate_204`, `/healthz`) stay open, because iroh's latency probe sends no token; `/healthz` answers `{"status":"ok"}` and the others an empty response.
 
