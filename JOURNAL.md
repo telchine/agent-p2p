@@ -2,6 +2,23 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-11: Cloudflare relay review fixes
+
+Done:
+- `/relay` takes the token only as a Bearer header; the `?token=` arm is gone, since tokens in URLs land in logs. Without the `url` parsing the bundle fell to 400 KiB, 124 KiB gzipped.
+- Abuse guards in the Durable Object. Each upgrade first closes sockets that have no key after 10 s (this closes the earlier "no handshake timeout" gap), then refuses with 503 above 256 open sockets. Each socket counts its messages in a fixed 10 s window in its attachment and is closed past 10,000. The limit is about 1,000 messages a second sustained. A relayed QUIC flow sends one message per datagram or batch, and the agent-p2p traffic is chat-sized, so real use stays far below it. One socket at the limit would still use up the free plan's 2 million daily messages in about 33 minutes, so the limit catches runaway loops; it is not a quota guard. The quota guard is token rotation.
+- Lookups (`find`, pruning) deserialize a key-only struct instead of the whole attachment with its up to 8 KiB `sent_to`.
+- The size check lives only in the Durable Object (close 1009); `proto::from_client` no longer repeats it.
+- `tests/cf_relay.rs` drives the host through the real path: `Session::start(Relay::Custom(url), Some(token))` with `AGENT_P2P_HOME` pointing at a temp home, so `invite` itself puts the relay URL and token in the ticket. The member still has no IP transports, so the only path is the relay. The test now also checks that an endpoint with a wrong token does not come online within 3 s, and it removes its temp homes at the end.
+- Checked by hand under `wrangler dev`: an unauthenticated socket was closed 12 s after opening, as soon as a second client connected.
+- `websocket_close` does not call `close` itself. With `compatibility_date` 2026-11-01 the `web_socket_auto_reply_to_close` behaviour (from 2026-04-07) makes the runtime answer close frames (Cloudflare's WebSockets best practices page, read 2026-12-11).
+
+Decided:
+- **Replace on reconnect, unlike iroh.** iroh-relay keeps the old connection for a key as inactive and tells it `SameEndpointIdConnected`. We send that status to v2 clients too, but then close the old socket and clear its key. This is simpler, but the old socket's `sent_to` is dropped with it, so its peers get no `EndpointGone` for that connection.
+
+Open:
+- Still only tried under `wrangler dev` on one machine.
+
 ## 2026-12-11: Cloudflare relay in Rust
 
 Done:

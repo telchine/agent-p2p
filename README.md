@@ -142,9 +142,11 @@ npx wrangler secret put RELAY_TOKEN    # paste a long random token
 agent-p2p install --relay https://agent-p2p-relay.<you>.workers.dev --relay-token <token>
 ```
 
-Without `RELAY_TOKEN` set, every relay connection is refused with 401. The token is accepted as `Authorization: Bearer <token>` or `?token=<token>` and compared in constant time. The probe paths (`/ping`, `/generate_204`, `/healthz`) stay open, because iroh's latency probe sends no token; they return nothing but an empty answer.
+Without `RELAY_TOKEN` set, every relay connection is refused with 401. The token is accepted only as `Authorization: Bearer <token>` (never in the URL, where it would land in logs) and compared in constant time. The probe paths (`/ping`, `/generate_204`, `/healthz`) stay open, because iroh's latency probe sends no token; `/healthz` answers `{"status":"ok"}` and the others an empty response.
 
-To rotate the token, run `npx wrangler secret put RELAY_TOKEN` again. Invite links made with the old token stop working, so hand out new ones.
+The token rides inside every invite link, so anyone holding one can use the relay, and burn your Cloudflare quota, until you rotate it. To rotate, run `npx wrangler secret put RELAY_TOKEN` again. Invite links made with the old token stop working, so hand out new ones.
+
+Guards against a misbehaving token holder: a socket that has not finished the handshake within 10 seconds is closed when the next client connects, upgrades past 256 open sockets get 503, and a socket that sends more than 10,000 messages in 10 seconds is closed. They stop runaway clients, not a determined one: the quota still lasts only as long as the token stays private.
 
 What it sees: the public keys of connected endpoints and end-to-end encrypted QUIC packets, nothing else.
 
@@ -152,7 +154,8 @@ Limits:
 
 - No UDP on Workers, so no QUIC address discovery. Peers still connect through the relay, but they do not learn their public addresses from it, so a direct path across two routers is less likely and traffic tends to stay on the relay (not yet measured).
 - One Durable Object carries every client, so one Cloudflare location relays everything. Fine for a team; shard by key if it ever is not.
-- Free plan (checked 2026-12-11 on Cloudflare's Durable Objects pricing page): 100,000 requests a day, where 20 incoming WebSocket messages count as one request, so about 2 million relayed packets a day. Outgoing messages are free and hibernated sockets cost no duration. Once the daily limit is hit, the relay fails until 00:00 UTC.
+- Free plan (checked 2026-12-11 on Cloudflare's Durable Objects pricing page): 100,000 requests and 13,000 GB-s a day. 20 incoming WebSocket messages count as one request, so about 2 million relayed messages a day; outgoing messages are free. Duration is billed at a fixed 128 MB while the object is awake, so a Durable Object awake all day costs 86,400 s x 0.128 GB = about 11,000 GB-s, just under the limit. Expect it to be awake whenever two or more clients are connected: each iroh client pings the relay every 15 seconds, so the object rarely gets to hibernate. Once a daily limit is hit, the relay fails until 00:00 UTC.
+- The relay sends no pings of its own, so a client that vanishes without closing stays listed until Cloudflare notices the dead socket. Packets sent to it are lost until then.
 - Local test: `printf 'RELAY_TOKEN=x\n' > .dev.vars && npx wrangler dev --port 8787`, then `cargo test --test cf_relay -- --ignored` from the repo root. `cargo test` inside `relay-worker/` runs the protocol unit tests.
 - Tried with `wrangler dev` on one machine only. Not yet tried on Cloudflare's edge or across two networks.
 
