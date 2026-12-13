@@ -2,6 +2,19 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-13: README in the telchine drawing-sheet style
+
+Done:
+- README gets a banner (FIG. 1: host, peer and an optional relay) and a "how it works" figure (FIG. 2A same network, 2B across the internet), drawn in the telchine profile style: blueprint blue, Geist, sheet border, title block.
+- Badges, a section nav, a feature grid, and tables for commands and message delivery. Reference detail (install files, dashboard keys, Cloudflare limits, self-hosted relay, troubleshooting) moved into collapsible sections. No content dropped.
+- Status updated: the Cloudflare relay was tested on Cloudflare's edge with Claude Code.
+
+Decided:
+- **Drawings as committed PNGs, made by a script.** `.github/assets/draw.py` writes the SVGs and renders 2x PNGs with headless Chrome, so GitHub shows Geist without the font being installed. Fonts are passed as arguments, not committed.
+
+Next:
+- A real screenshot of the TUI for the Dashboard section.
+
 ## 2026-12-11: TUI says which session you stop
 
 Done:
