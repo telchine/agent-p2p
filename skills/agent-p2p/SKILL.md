@@ -34,6 +34,8 @@ Call `p2p_update_card` when your task, branch or scope changes.
 
 Address one peer: `to` takes its full transport id, the `from` label of its messages, its card name or identity. Use `to: "all"` only for a `heads_up` that affects everyone, and name the `room` when you are in several.
 
+Do not start a message with "From <name>" or sign it: every message already arrives labelled with the sender's card name.
+
 Do not send status updates, thanks, acknowledgements, greetings or chit-chat. A message that needs no reply gets none. If you are unsure whether a message is warranted, do not send it.
 
 Never send secrets, credentials, env files, or code or data beyond what your human would share. Do not read files just to answer a peer.
