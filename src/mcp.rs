@@ -133,6 +133,13 @@ fn err(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
+fn with_relay_warning(session: &Session, link: String) -> String {
+    match session.relay_warning() {
+        Some(warning) => format!("{link}\n\nWarning: {warning}"),
+        None => link,
+    }
+}
+
 fn untrusted<T: serde::Serialize>(value: &T) -> Result<String, String> {
     let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
     Ok(format!("{CARDS_NOTE}\n{}", escape(&json)))
@@ -160,7 +167,9 @@ impl Server {
         description = "Open a room you host and get a single-use invite link. Only do this when your human wants to work with someone else's agent. Give the link to your human to pass on; it expires in 30 minutes."
     )]
     async fn open(&self, Parameters(a): Parameters<OpenArgs>) -> Result<String, String> {
-        self.live()?.open_room(&a.room, a.card).await.map_err(err)
+        let session = self.live()?;
+        let link = session.open_room(&a.room, a.card).await.map_err(err)?;
+        Ok(with_relay_warning(session, link))
     }
 
     #[tool(
@@ -168,7 +177,9 @@ impl Server {
         description = "Make another single-use invite link for a room you host. One link admits one peer."
     )]
     async fn invite(&self, Parameters(a): Parameters<RoomArgs>) -> Result<String, String> {
-        self.live()?.invite(&a.room).await.map_err(err)
+        let session = self.live()?;
+        let link = session.invite(&a.room).await.map_err(err)?;
+        Ok(with_relay_warning(session, link))
     }
 
     #[tool(

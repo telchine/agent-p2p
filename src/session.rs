@@ -698,7 +698,7 @@ impl Session {
     }
 
     pub async fn invite(&self, room: &str) -> Result<String> {
-        let (room_id, secret, expires) = {
+        let (room_id, name, secret, expires) = {
             let mut st = self.state();
             let id = st.find_room(room)?;
             let room = st.rooms.get_mut(&id).context("the room is gone")?;
@@ -717,12 +717,15 @@ impl Session {
             });
             let name = room.name.clone();
             st.log(Some(&name), format!("new invite for {name}"), None);
-            (id, secret, expires)
+            (id, name, secret, expires)
         };
         if self.relay != Relay::None {
             let _ = timeout(ONLINE_WAIT, self.endpoint.online()).await;
         }
         let mut host = self.endpoint.addr();
+        if let Some(warning) = self.relay_warning() {
+            self.state().log(Some(&name), warning, None);
+        }
         let local = self.endpoint.bound_sockets().into_iter().map(loopback);
         host.addrs.extend(local.map(TransportAddr::Ip));
         let relay = self.own_relay().cloned();
@@ -1023,6 +1026,16 @@ impl Session {
         );
     }
 
+    pub fn relay_warning(&self) -> Option<String> {
+        if self.relay == Relay::None || self.endpoint.addr().relay_urls().next().is_some() {
+            return None;
+        }
+        Some(format!(
+            "relay {} is not reachable, so this invite only works on this network. Check the relay is up (GET /ping answers 200) and that no firewall blocks it.",
+            self.relay
+        ))
+    }
+
     fn own_relay(&self) -> Option<&RelayUrl> {
         match &self.relay {
             Relay::Custom(url) => Some(url),
@@ -1079,8 +1092,14 @@ impl Session {
     }
 
     async fn connect_join(self: &Arc<Self>, ticket: &Ticket, card: Card) -> Result<JoinState> {
-        let relayed = ticket.relay.is_some() || ticket.host.relay_urls().next().is_some();
-        let conn = match self.endpoint.connect(ticket.host.clone(), ALPN).await {
+        let mut host = ticket.host.clone();
+        if let Some(url) = &ticket.relay
+            && host.relay_urls().next().is_none()
+        {
+            host.addrs.insert(TransportAddr::Relay(url.clone()));
+        }
+        let relayed = host.relay_urls().next().is_some();
+        let conn = match self.endpoint.connect(host, ALPN).await {
             Ok(conn) => conn,
             Err(_) if !relayed => bail!(NO_DIRECT_PATH),
             Err(e) => return Err(anyhow!(e).context("could not reach the host")),
@@ -1793,6 +1812,47 @@ mod tests {
         let config = endpoint.remove_relay(&url).await.unwrap();
         assert_eq!(config.auth_token.as_deref(), Some("tok"));
         s.stop().await;
+    }
+
+    #[tokio::test]
+    async fn invite_carries_the_relay_and_joins_through_it() {
+        use iroh::tls::CaTlsConfig;
+        let (map, url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let bind = |mode| {
+            Endpoint::builder(presets::Minimal)
+                .alpns(vec![ALPN.to_vec()])
+                .relay_mode(mode)
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .bind()
+        };
+        let temp =
+            || std::env::temp_dir().join(format!("agent-p2p-unit-{}", &random_token()[..12]));
+        let host_endpoint = bind(RelayMode::Custom(map)).await.unwrap();
+        let host_home = temp();
+        identity::private_dir(&host_home).unwrap();
+        let host =
+            Session::build(host_home, host_endpoint, Relay::Custom(url.clone()), None).unwrap();
+        let link = host.open_room("r", Card::default()).await.unwrap();
+        let mut ticket = Ticket::from_link(&link).unwrap();
+        assert!(ticket.host.relay_urls().any(|u| *u == url));
+        assert!(host.relay_warning().is_none());
+
+        ticket.host = iroh::EndpointAddr::from_parts(
+            ticket.host.id,
+            [TransportAddr::Ip("192.0.2.1:9".parse().unwrap())],
+        );
+        let joiner_home = temp();
+        identity::private_dir(&joiner_home).unwrap();
+        let joiner_endpoint = bind(RelayMode::Custom(RelayMap::empty())).await.unwrap();
+        let joiner = Session::start_with(joiner_home, joiner_endpoint).unwrap();
+        let state = joiner
+            .join(&ticket.to_link().unwrap(), Card::default())
+            .await;
+        assert!(matches!(state, Ok(JoinState::Pending)), "{state:?}");
+        joiner.stop().await;
+        host.stop().await;
     }
 
     #[tokio::test]

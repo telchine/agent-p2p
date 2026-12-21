@@ -1,6 +1,8 @@
 use agent_p2p::{cli, hook, install, mcp, tui};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Parser)]
 #[command(version, about = "Peer-to-peer rooms for coding agents")]
@@ -31,6 +33,15 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Ok(filter) = std::env::var("RUST_LOG") {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+            .finish()
+            .with(filter.parse::<tracing_subscriber::filter::Targets>()?)
+            .init();
+    }
     match Args::parse().cmd {
         None => tui::run().await,
         Some(Cmd::Cli(cmd)) => cli::run(cmd).await,

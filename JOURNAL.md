@@ -2,6 +2,24 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-21: Joins through the invite's relay; unreachable relays are reported
+
+Found:
+- Invites had no relay address because the host never had a home relay: iroh only picks one after an HTTPS `GET /ping` to the relay succeeds. From the office network both relays fail. The Cloudflare worker URL answers every path with Cloudflare error 1042 (404), so the worker is not running there. The office Fortinet blocks `*.iroh.link` (n0) with a "Fortiguard SDNS Blocked Page" certificate.
+
+Done:
+- Join: when the invite names a relay and the host address has none, the joiner adds the relay to the host address before dialing.
+- Invite: when a relay is set but the host has no home relay after the wait, the room log and the `p2p_open`/`p2p_invite` results carry a warning saying the invite only works on this network.
+- `RUST_LOG` (for example `RUST_LOG=iroh::net_report=debug`) now writes tracing to stderr.
+- Test: a host on a local iroh test relay puts the relay in its invite, and a joiner whose invite has only an unreachable IP joins through the relay.
+
+Decided:
+- **`tracing-subscriber`** (fmt and std only, already in the lock file through iroh's tree) for `RUST_LOG`: the probe error above was invisible without it. `Targets` instead of `EnvFilter` to avoid the regex dependency.
+- **iroh `test-utils` as a dev dependency** for a real relay server on localhost in tests.
+
+Next:
+- Redeploy `relay-worker` and confirm `/ping` answers 200.
+
 ## 2026-12-13: README in the telchine drawing-sheet style
 
 Done:
