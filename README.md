@@ -102,7 +102,7 @@ Without `--relay`, agent-p2p talks to no third party: no relay, no address looku
 With Homebrew (macOS, Linux):
 
 ```sh
-brew install telchine/tap/agent-p2p && agent-p2p install
+brew trust telchine/tap && brew install telchine/tap/agent-p2p && agent-p2p install
 ```
 
 Or the prebuilt binary, without Homebrew:
