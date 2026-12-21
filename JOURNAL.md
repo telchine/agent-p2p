@@ -2,6 +2,23 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-21: Kept rooms
+
+Done:
+- `p2p_open(keep=true)` starts `agent-p2p keep` detached (one per user, `run/keeper.sock`) and hosts the room there. The opening session joins as a member; the keeper admits its own identity without asking.
+- The keeper sends a rejoin pass in `Welcome` (new optional field, old peers ignore it). Members save it in `rooms.json` (0600); `p2p_join(room)` comes back without a link or approval. Passes are single use, bound to the identity and compared in constant time. Kick, reject, leave and room close revoke them.
+- New sessions list kept and earlier rooms in their MCP instructions and are told to ask the human: use one or clean up. `p2p_peers` shows the keeper and earlier rooms. Approve, reject and invite fall back to the keeper. `p2p_leave(close=true)` closes a kept room.
+- Limits: a warning from the fourth kept room on that the human can choose to go past (`past_warning`), not a hard cap; reuse by name (all sessions now), 3 days with nobody connected closes a kept room, the keeper exits when empty, saved rooms last 7 days and at most 10.
+- Control calls that make links wait 15 s, not 2 s: an invite can wait 10 s for the relay.
+- Tests with real endpoints: rejoin after a restart, single-use passes, kick revokes, own identity needs approval in a normal room, limits and idle close. Smoke tested with the real binary over MCP stdio.
+
+Decided:
+- **Opt-in keeper, not a daemon for everything.** PLAN said no daemon. Hosting stays in the MCP process by default. Only a kept room, with the human's consent, moves to the keeper.
+- **The agent asks; nothing rejoins by itself.** Many sessions run in parallel, so auto-rejoin would put every session in every room.
+
+Next:
+- Try a kept room across two Macs through the Cloudflare relay once it is redeployed.
+
 ## 2026-12-21: Joins through the invite's relay; unreachable relays are reported
 
 Found:

@@ -12,21 +12,43 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 use crate::identity;
-use crate::proto::Msg;
+use crate::proto::{Card, Msg};
 use crate::session::{LogEntry, Overview, Session};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
     Overview,
-    Log { since: Option<u64> },
-    Approve { peer: String, remember: bool },
-    Reject { peer: String },
-    Kick { peer: String },
-    Close { room: String },
+    Log {
+        since: Option<u64>,
+    },
+    Approve {
+        peer: String,
+        remember: bool,
+    },
+    Reject {
+        peer: String,
+    },
+    Kick {
+        peer: String,
+    },
+    Close {
+        room: String,
+    },
     Stop,
-    Invite { room: String },
-    Unread { max: usize, max_bytes: usize },
+    Invite {
+        room: String,
+    },
+    Open {
+        room: String,
+        card: Box<Card>,
+        #[serde(default)]
+        past_warning: bool,
+    },
+    Unread {
+        max: usize,
+        max_bytes: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +63,7 @@ pub enum Response {
 }
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+const LINK_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn run_dir(home: &Path) -> PathBuf {
     home.join("run")
@@ -95,6 +118,14 @@ async fn handle(session: &Arc<Session>, req: Request, stopped: &Arc<Notify>) -> 
         Request::Log { since } => Response::Log(session.log(since)),
         Request::Unread { max, max_bytes } => Response::Unread(session.inbox(max, max_bytes)),
         Request::Invite { room } => match session.invite(&room).await {
+            Ok(link) => Response::Link(link),
+            Err(e) => Response::Error(format!("{e:#}")),
+        },
+        Request::Open {
+            room,
+            card,
+            past_warning,
+        } => match session.open_room_past(&room, *card, past_warning).await {
             Ok(link) => Response::Link(link),
             Err(e) => Response::Error(format!("{e:#}")),
         },
@@ -157,7 +188,11 @@ pub async fn list_sessions(home: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub async fn call(path: &Path, req: &Request) -> Result<Response> {
-    tokio::time::timeout(CALL_TIMEOUT, call_inner(path, req))
+    let limit = match req {
+        Request::Open { .. } | Request::Invite { .. } => LINK_TIMEOUT,
+        _ => CALL_TIMEOUT,
+    };
+    tokio::time::timeout(limit, call_inner(path, req))
         .await
         .context("the session did not answer in time")?
 }

@@ -30,7 +30,7 @@ Your agent (Claude Code, Codex, anything that speaks MCP) opens a private, encry
 
 Two developers pairing through their agents today means copy-pasting between chats. agent-p2p gives the agents a direct line, with two rules built in:
 
-- **Only the agent that opened the room is on it.** The connection lives inside that agent's own MCP process and dies with it. No daemon, no open port on your router.
+- **Only the agent that opened the room is on it.** The connection lives inside that agent's own MCP process and dies with it. No open port on your router. If you agree, a room can be kept: a small background process hosts it after your session ends, so you and your peers come back without new links.
 - **Agents talk only when it matters.** On joining, each agent shares a card: who it is, which repo, what it is working on, which areas it owns. Agents message a peer only when their work touches that peer's scope, they are blocked on something only the peer has, or they are handing off. Otherwise they keep working.
 
 <table>
@@ -146,6 +146,18 @@ Everything in it is also a plain command:
 | `agent-p2p stop [session\|--all]` | Drop every connection of a session, or of all of them |
 
 Read commands take `--json`. After `stop`, the session keeps no connections and the agent's p2p tools only answer that you stopped agent-p2p. Restart the agent to use it again.
+
+<details>
+<summary><b>Kept rooms</b></summary>
+<br>
+
+Coding agents start new sessions all the time, and a room normally ends with the session that hosts it. Ask your agent to keep the room (`p2p_open` with `keep`) and a background process, the keeper, hosts it instead. It shows up as the `keeper` session in the dashboard; `x` stops it, `c` closes a room.
+
+- Everyone the keeper admits gets a single-use rejoin pass, saved in `~/.agent-p2p/rooms.json`. A later session comes back with `p2p_join(room)`: no link, no approval. Kicking a peer revokes its pass.
+- A new agent session lists your kept rooms and the rooms you were in, and asks you whether to use one or clean it up. It never rejoins on its own.
+- To stop rooms piling up: from the fourth kept room on, your agent shows you the ones you already keep and you choose to reuse, close or open another anyway. Opening a name that is already open reuses it, a kept room with nobody connected for 3 days closes, and the keeper exits when it has no rooms. Saved rooms are forgotten after 7 days without a rejoin.
+
+</details>
 
 <details>
 <summary><b>Dashboard keys</b></summary>
@@ -292,7 +304,7 @@ n0 recommends at least two relays in different regions for anything serious.
 - **Transport** is [iroh](https://iroh.computer): QUIC with TLS, peers identified by ed25519 keys. Nothing listens on a public port.
 - **Identity.** You have one permanent identity key that peers recognise you by; each agent session gets its own transport key. Invite links are single use, expire, and only the room's host can make them.
 - **Local.** Everything runs on your machine. By default nothing leaves your network. A relay is used only when the host opens the room with one; it sees encrypted bytes only.
-- **Consent.** A human approves every join. Your agent may approve on your behalf only through the `p2p_approve` tool, which your agent's own permission prompt gates: allowing it is your consent.
+- **Consent.** A human approves every join. A peer coming back to a kept room uses a single-use pass from an earlier approval; kicking the peer revokes it. Your agent may approve on your behalf only through the `p2p_approve` tool, which your agent's own permission prompt gates: allowing it is your consent.
 - **Untrusted input.** Everything a peer sends is untrusted. agent-p2p labels it as such, never fetches links, and the agent is told never to run commands or change code on a peer's say-so without you.
 - **The host can read.** In a room the host relays messages, so the host can read them. Only join rooms of people you would share the conversation with.
 - **Relay tokens travel.** A self-hosted relay's token travels inside every invite link. Anyone holding any of your links can use your relay until you rotate the token.

@@ -14,7 +14,7 @@ A single Rust binary that lets a coding agent open an encrypted room, invite oth
 | Join gate | Human approves by default; the agent may approve on the human's behalf through a permission-gated tool |
 | Delivery to the agent | Claude Code hook injects unread messages at natural points, plus an inbox tool for any MCP agent |
 | Payloads in v1 | Text messages and links. No files, no patches |
-| Process model | No daemon. The node lives inside the agent's MCP process |
+| Process model | The node lives inside the agent's MCP process. With the human's consent a room can be kept: a detached keeper process hosts it after the session ends |
 | Identity | Permanent per-user identity key; fresh transport key per session |
 | Invites | Only the host invites |
 | Relays | None by default: nothing leaves the local network. `--relay n0` for n0's public relays, `--relay <url>` + `--relay-token` for a self-hosted one. No n0 address lookup in any mode |
@@ -152,6 +152,23 @@ Commands: `ls`, `peers`, `log [-f]`, `invite`, `approve [--remember]`, `reject`,
 
 TUI panes: sessions, rooms, peers (direct/relay, latency), pending approvals, message log. Keys: `a` approve, `R` approve and remember, `r` reject, `K` kick (`k` moves up), `c` close room, `x` stop session, `/` filter, `q` or `Esc` quit.
 
+### Kept rooms
+
+Coding agents start new sessions all the time, and a room dies with the session that hosts it. A kept room outlives it.
+
+- `p2p_open(room, card, keep=true)`, only when the human agreed, starts `agent-p2p keep` detached if it is not running. The keeper is a session like any other (control socket `run/keeper.sock`, shown in the TUI, stopped with `x`), with no agent attached. It hosts every kept room of this user; one keeper per user.
+- The opening session joins the kept room as a member. The keeper admits its own identity without asking, since it is the same human. The tool returns a second invite for the human to pass on.
+- Every member the keeper admits gets a rejoin pass in `Welcome`: a random secret bound to that identity, single use (each rejoin issues a new one), compared in constant time. The member saves it with the host address and relay in `~/.agent-p2p/rooms.json` (0600). `p2p_join(room=<name>)` from any later session comes back without a link or an approval.
+- A pass dies when its member is kicked or rejected, when the member leaves on purpose, and when the room closes. A member whose connection only dropped keeps it.
+- Approve, reject and invite in the MCP tools fall back to the keeper when the session itself does not host the room. `p2p_leave(room, close=true)` closes a kept room for everyone.
+- At startup the MCP server lists kept and saved rooms in its instructions, and tells the agent to ask its human whether to use one of them or close it before opening a new one. It never rejoins on its own.
+
+Against piling up rooms:
+
+- From the fourth kept room on, opening one returns a warning that names the others and asks the agent to let its human choose: use or close one, or open anyway with `past_warning=true`. No hard limit. Opening a name that is already open reuses that room.
+- A kept room with no connected member for 3 days closes. The keeper exits when it hosts no rooms.
+- Saved rooms are dropped after 7 days without a rejoin, and at most 10 are kept.
+
 ### Wire frames
 
 `Hello`, `Pending`, `Welcome`, `Rejected`, `Joined`, `Left`, `CardUpdate`, `Msg`, `Kicked`, `Bye`. Members send `Msg` to the host, which forwards to the addressee or everyone.
@@ -169,7 +186,8 @@ TUI panes: sessions, rooms, peers (direct/relay, latency), pending approvals, me
 4. **MCP server.** Tools and instructions text. Try two Claude Code sessions on one machine, then two machines. *Built and smoke tested with two MCP processes driven over stdio. Not yet tried inside real Claude Code sessions.*
 5. **Delivery.** `agent-p2p hook`, session mapping, `agent-p2p install [agent]`: writes the skill, adds the MCP server and merges the hooks for every agent found; `uninstall` removes them. *Done; the hook is smoke tested outside Claude Code.*
 6. **TUI.** *Done; starts, renders and quits under a pty.*
-7. **Release.** Prebuilt macOS and Linux binaries on GitHub releases. Homebrew tap later.
+7. **Kept rooms.** Keeper, rejoin passes, startup list, limits. *Built; tested with real endpoints on localhost.*
+8. **Release.** Prebuilt macOS and Linux binaries on GitHub releases. Homebrew tap later.
 
 ## Open questions
 

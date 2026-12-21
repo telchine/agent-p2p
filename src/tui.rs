@@ -1280,6 +1280,7 @@ mod tests {
             name: name.into(),
             role: Role::Member,
             joined: true,
+            kept: false,
             peers: Vec::new(),
         };
         let mut ov = Overview {
@@ -1361,6 +1362,7 @@ mod tests {
                     name: "auth-refactor".into(),
                     role: Role::Host,
                     joined: true,
+                    kept: false,
                     peers: vec![
                         peer("bob", "transportbob0123456789", PeerStatus::Active),
                         peer("carol\x1b[31m", "transportcarol", PeerStatus::Pending),

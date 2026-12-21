@@ -33,6 +33,11 @@ const LINK_QUEUE: usize = 256;
 const ERROR_LOG_EVERY: Duration = Duration::from_secs(60);
 const CLOSE_GRACE: Duration = Duration::from_secs(3);
 const ONLINE_WAIT: Duration = Duration::from_secs(10);
+pub const KEPT_WARN: usize = 3;
+pub const KEEP_IDLE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+const SAVED_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_SAVED: usize = 10;
+pub const KEEPER_ID: &str = "keeper";
 pub const NO_DIRECT_PATH: &str = "Could not reach the host directly. Without a relay, both machines must be on the same network (or a VPN like Tailscale). Ask the host to open the room with a relay.";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -153,6 +158,8 @@ pub struct RoomView {
     pub name: String,
     pub role: Role,
     pub joined: bool,
+    #[serde(default)]
+    pub kept: bool,
     pub peers: Vec<PeerView>,
 }
 
@@ -194,6 +201,7 @@ pub struct Session {
     endpoint: Endpoint,
     relay: Relay,
     relay_token: Option<String>,
+    keeper: bool,
     stopped: AtomicBool,
     state: Mutex<State>,
 }
@@ -222,6 +230,39 @@ struct Room {
     uplink: Option<PeerLink>,
     relay: Option<RelayUrl>,
     flood_logged: bool,
+    passes: HashMap<String, String>,
+    ticket: Option<Ticket>,
+    idle_since: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedRoom {
+    pub name: String,
+    pub ticket: Ticket,
+    pub saved: u64,
+}
+
+fn saved_path(home: &Path) -> PathBuf {
+    home.join("rooms.json")
+}
+
+pub fn load_saved(home: &Path) -> Vec<SavedRoom> {
+    let Ok(bytes) = std::fs::read(saved_path(home)) else {
+        return vec![];
+    };
+    let mut rooms: Vec<SavedRoom> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let now = now_secs();
+    rooms.retain(|r| now.saturating_sub(r.saved) < SAVED_TTL.as_secs());
+    rooms
+}
+
+// ponytail: read-modify-write without a lock, two sessions saving at the same instant can drop one entry
+fn edit_saved(home: &Path, edit: impl FnOnce(&mut Vec<SavedRoom>)) -> Result<()> {
+    let mut rooms = load_saved(home);
+    edit(&mut rooms);
+    rooms.sort_by_key(|r| std::cmp::Reverse(r.saved));
+    rooms.truncate(MAX_SAVED);
+    identity::write_private(&saved_path(home), &serde_json::to_vec(&rooms)?)
 }
 
 struct Invite {
@@ -499,6 +540,17 @@ impl State {
         found
     }
 
+    fn take_pass(&mut self, identity: &str, secret: &str) -> Option<String> {
+        let room = self.rooms.values_mut().find(|r| {
+            r.role == Role::Host
+                && r.passes
+                    .get(identity)
+                    .is_some_and(|p| identity::ct_eq(p.as_bytes(), secret.as_bytes()))
+        })?;
+        room.passes.remove(identity);
+        Some(room.id.clone())
+    }
+
     fn remove_member(&mut self, room_id: &str, transport: &str, frame: Frame, verb: &str) {
         let Some(room) = self.rooms.get_mut(room_id) else {
             return;
@@ -614,12 +666,23 @@ impl Session {
     pub async fn start(relay: Relay, relay_token: Option<String>) -> Result<Arc<Session>> {
         let home = identity::home()?;
         let endpoint = bind_endpoint(relay_mode(&relay, relay_token.as_deref())?).await?;
-        Self::build(home, endpoint, relay, relay_token)
+        Self::build(home, endpoint, relay, relay_token, false)
+    }
+
+    pub async fn start_keeper(relay: Relay, relay_token: Option<String>) -> Result<Arc<Session>> {
+        let home = identity::home()?;
+        let endpoint = bind_endpoint(relay_mode(&relay, relay_token.as_deref())?).await?;
+        Self::build(home, endpoint, relay, relay_token, true)
     }
 
     pub fn start_with(home: PathBuf, endpoint: Endpoint) -> Result<Arc<Session>> {
         identity::private_dir(&home)?;
-        Self::build(home, endpoint, Relay::None, None)
+        Self::build(home, endpoint, Relay::None, None, false)
+    }
+
+    pub fn keeper_with(home: PathBuf, endpoint: Endpoint) -> Result<Arc<Session>> {
+        identity::private_dir(&home)?;
+        Self::build(home, endpoint, Relay::None, None, true)
     }
 
     fn build(
@@ -627,10 +690,14 @@ impl Session {
         endpoint: Endpoint,
         relay: Relay,
         relay_token: Option<String>,
+        keeper: bool,
     ) -> Result<Arc<Session>> {
         let identity = identity::load_or_create(&home)?;
         let mut id = random_token();
         id.truncate(12);
+        if keeper {
+            id = KEEPER_ID.to_string();
+        }
         let session = Arc::new(Session {
             socket: crate::ctl::socket_path(&home, &id),
             id,
@@ -639,6 +706,7 @@ impl Session {
             endpoint: endpoint.clone(),
             relay,
             relay_token,
+            keeper,
             stopped: AtomicBool::new(false),
             state: Mutex::new(State::default()),
         });
@@ -671,9 +739,35 @@ impl Session {
     }
 
     pub async fn open_room(&self, name: &str, card: Card) -> Result<String> {
+        self.open_room_past(name, card, false).await
+    }
+
+    pub async fn open_room_past(
+        &self,
+        name: &str,
+        card: Card,
+        past_warning: bool,
+    ) -> Result<String> {
         let name: String = clean(name.trim()).chars().take(64).collect();
         ensure!(!name.is_empty(), "a room needs a name");
         card.validate()?;
+        let existing = {
+            let st = self.state();
+            let hosted: Vec<&Room> = st.rooms.values().filter(|r| r.role == Role::Host).collect();
+            let same = hosted.iter().find(|r| r.name == name).map(|r| r.id.clone());
+            if same.is_none() && self.keeper && hosted.len() >= KEPT_WARN && !past_warning {
+                let names: Vec<&str> = hosted.iter().map(|r| r.name.as_str()).collect();
+                bail!(
+                    "you already keep {} rooms in the background ({}). Each stays open until it is closed or nobody is connected for 3 days. Ask your human whether to use or close one of these, or to open another anyway (past_warning=true)",
+                    hosted.len(),
+                    names.join(", ")
+                );
+            }
+            same
+        };
+        if let Some(id) = existing {
+            return self.invite(&id).await;
+        }
         let id = random_token();
         {
             let mut st = self.state();
@@ -690,6 +784,9 @@ impl Session {
                     uplink: None,
                     relay: None,
                     flood_logged: false,
+                    passes: HashMap::new(),
+                    ticket: None,
+                    idle_since: None,
                 },
             );
             st.log(Some(&name), format!("opened room {name}"), None);
@@ -776,17 +873,24 @@ impl Session {
             return Err(e);
         }
         let claimed = claimed.parse::<PublicKey>()?.to_string();
-        let known = identity::is_known(&self.home, &claimed).unwrap_or(false);
+        let known = (self.keeper && claimed == self.identity.public().to_string())
+            || identity::is_known(&self.home, &claimed).unwrap_or(false);
         let peer = Peer {
             identity: claimed,
             transport: transport.clone(),
             card: card.capped(),
         };
-        let (room_id, expires) = {
+        let (room_id, expires, known) = {
             let mut st = self.state();
-            let Some((room_id, expires)) = st.take_invite(&invite_secret) else {
-                reject("this invite is not valid or was already used");
-                return Ok(());
+            let (room_id, expires, known) = match st.take_invite(&invite_secret) {
+                Some((room_id, expires)) => (room_id, expires, known),
+                None => match st.take_pass(&peer.identity, &invite_secret) {
+                    Some(room_id) => (room_id, u64::MAX, true),
+                    None => {
+                        reject("this invite is not valid or was already used");
+                        return Ok(());
+                    }
+                },
             };
             if expires <= now_secs() {
                 reject("this invite has expired");
@@ -827,7 +931,7 @@ impl Session {
                     None,
                 );
             }
-            (room_id, expires)
+            (room_id, expires, known)
         };
         if !known {
             self.expire_pending(&room_id, &transport, expires);
@@ -871,6 +975,10 @@ impl Session {
         member.status = PeerStatus::Active;
         let joiner = member.peer.clone();
         let link = member.link.clone();
+        let pass = self.keeper.then(random_token);
+        if let Some(pass) = &pass {
+            room.passes.insert(joiner.identity.clone(), pass.clone());
+        }
         let mut members = vec![host];
         members.extend(
             room.members
@@ -882,6 +990,7 @@ impl Session {
             link.send(Frame::Welcome {
                 room_name: room.name.clone(),
                 members,
+                pass,
             });
         }
         broadcast(
@@ -1116,12 +1225,20 @@ impl Session {
         let first = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv))
             .await
             .context("the host did not answer")??;
+        let mut pass = None;
         let state = match first {
             Some(Frame::Pending) => JoinState::Pending,
-            Some(Frame::Welcome { room_name, members }) => JoinState::Joined {
+            Some(Frame::Welcome {
                 room_name,
-                members: members.into_iter().map(capped).collect(),
-            },
+                members,
+                pass: p,
+            }) => {
+                pass = p;
+                JoinState::Joined {
+                    room_name,
+                    members: members.into_iter().map(capped).collect(),
+                }
+            }
             Some(Frame::Rejected { reason }) => {
                 conn.close(0u32.into(), b"rejected");
                 return Ok(JoinState::Rejected {
@@ -1145,6 +1262,9 @@ impl Session {
                 uplink: Some(link.clone()),
                 relay: ticket.relay.clone(),
                 flood_logged: false,
+                passes: HashMap::new(),
+                ticket: Some(ticket.clone()),
+                idle_since: None,
             };
             match &state {
                 JoinState::Joined { room_name, members } => {
@@ -1174,6 +1294,7 @@ impl Session {
             } else {
                 "waiting for the host to approve".to_string()
             };
+            self.save_pass(&room, pass);
             let name = room.name.clone();
             let mut st = self.state();
             st.rooms.insert(ticket.room.clone(), room);
@@ -1184,6 +1305,7 @@ impl Session {
     }
 
     async fn member_read(self: Arc<Self>, room_id: String, link: PeerLink, mut recv: RecvStream) {
+        let mut ended = false;
         let reason = loop {
             let frame = match read_frame(&mut recv).await {
                 Ok(Some(frame)) => frame,
@@ -1202,8 +1324,13 @@ impl Session {
             let name = room.name.clone();
             let joined = room.joined;
             match frame {
-                Frame::Welcome { room_name, members } => {
+                Frame::Welcome {
+                    room_name,
+                    members,
+                    pass,
+                } => {
                     apply_welcome(room, &room_name, &members);
+                    self.save_pass(room, pass);
                     let name = room.name.clone();
                     st.log(Some(&name), format!("joined room {name}"), None);
                 }
@@ -1254,10 +1381,17 @@ impl Session {
                     }
                 }
                 Frame::Rejected { reason } => {
+                    ended = true;
                     break format!("the host declined: {}", clean(&reason));
                 }
-                Frame::Kicked => break "you were removed by the host".to_string(),
-                Frame::Bye => break "the host closed the room".to_string(),
+                Frame::Kicked => {
+                    ended = true;
+                    break "you were removed by the host".to_string();
+                }
+                Frame::Bye => {
+                    ended = true;
+                    break "the host closed the room".to_string();
+                }
                 _ => {}
             }
         };
@@ -1279,6 +1413,9 @@ impl Session {
             st.log(Some(&room.name), reason, None);
             room.relay
         };
+        if ended {
+            self.forget_saved(&room_id);
+        }
         self.release_relay(relay).await;
     }
 
@@ -1330,6 +1467,14 @@ impl Session {
         let (room_id, transport) = st
             .resolve(peer, None, |r, _| r.role == Role::Host)
             .with_context(|| format!("no single peer in a room you host matches {peer}"))?;
+        if let Some(room) = st.rooms.get_mut(&room_id)
+            && let Some(identity) = room
+                .members
+                .get(&transport)
+                .map(|m| m.peer.identity.clone())
+        {
+            room.passes.remove(&identity);
+        }
         st.remove_member(&room_id, &transport, Frame::Kicked, "removed");
         Ok(())
     }
@@ -1344,16 +1489,108 @@ impl Session {
     }
 
     pub async fn leave(&self, room: &str) -> Result<Role> {
+        let live = self.state().find_room(room);
+        let id = match live {
+            Ok(id) => id,
+            Err(e) => {
+                let saved = self.find_saved(room).map_err(|_| e)?;
+                self.forget_saved(&saved.ticket.room);
+                return Ok(Role::Member);
+            }
+        };
         let (role, relay) = {
             let mut st = self.state();
-            let id = st.find_room(room)?;
             let room = st.rooms.get(&id).context("the room is gone")?;
             let found = (room.role, room.relay.clone());
             st.end_room(&id);
             found
         };
+        if role == Role::Member {
+            self.forget_saved(&id);
+        }
         self.release_relay(relay).await;
         Ok(role)
+    }
+
+    pub async fn rejoin(self: &Arc<Self>, room: &str, card: Card) -> Result<JoinState> {
+        let saved = self.find_saved(room)?;
+        let state = self.join(&saved.ticket.to_link()?, card).await?;
+        if matches!(state, JoinState::Rejected { .. }) {
+            self.forget_saved(&saved.ticket.room);
+        }
+        Ok(state)
+    }
+
+    pub fn saved_rooms(&self) -> Vec<SavedRoom> {
+        load_saved(&self.home)
+    }
+
+    fn find_saved(&self, query: &str) -> Result<SavedRoom> {
+        let rooms = self.saved_rooms();
+        let hits: Vec<&SavedRoom> = rooms
+            .iter()
+            .filter(|r| r.name == query || (!query.is_empty() && r.ticket.room.starts_with(query)))
+            .collect();
+        match hits.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => bail!("no room you were in before matches {query}"),
+            _ => bail!("{query} matches several earlier rooms; use the room id"),
+        }
+    }
+
+    fn save_pass(&self, room: &Room, pass: Option<String>) {
+        let (Some(pass), Some(ticket)) = (pass, &room.ticket) else {
+            return;
+        };
+        let saved = SavedRoom {
+            name: room.name.clone(),
+            ticket: Ticket {
+                secret: pass,
+                expires: u64::MAX,
+                ..ticket.clone()
+            },
+            saved: now_secs(),
+        };
+        let result = edit_saved(&self.home, |rooms| {
+            rooms.retain(|r| r.ticket.room != saved.ticket.room);
+            rooms.push(saved);
+        });
+        if let Err(e) = result {
+            self.state().log(
+                None,
+                clean(&format!("could not save the room: {e:#}")),
+                None,
+            );
+        }
+    }
+
+    fn forget_saved(&self, room_id: &str) {
+        let _ = edit_saved(&self.home, |rooms| {
+            rooms.retain(|r| r.ticket.room != room_id)
+        });
+    }
+
+    pub fn sweep_idle(&self, now: u64) -> bool {
+        let mut st = self.state();
+        let mut idle = vec![];
+        for room in st.rooms.values_mut() {
+            if room
+                .members
+                .values()
+                .any(|m| m.status == PeerStatus::Active)
+            {
+                room.idle_since = None;
+                continue;
+            }
+            let since = *room.idle_since.get_or_insert(now);
+            if now.saturating_sub(since) >= KEEP_IDLE.as_secs() {
+                idle.push(room.id.clone());
+            }
+        }
+        for id in idle {
+            st.end_room(&id);
+        }
+        st.rooms.is_empty()
     }
 
     pub async fn send(
@@ -1507,6 +1744,7 @@ impl Session {
                     name: room.name.clone(),
                     role: room.role,
                     joined: room.joined,
+                    kept: self.keeper && room.role == Role::Host,
                     peers,
                 }
             })
@@ -1616,6 +1854,9 @@ mod tests {
             uplink: None,
             relay: None,
             flood_logged: false,
+            passes: HashMap::new(),
+            ticket: None,
+            idle_since: None,
         }
     }
 
@@ -1832,8 +2073,14 @@ mod tests {
         let host_endpoint = bind(RelayMode::Custom(map)).await.unwrap();
         let host_home = temp();
         identity::private_dir(&host_home).unwrap();
-        let host =
-            Session::build(host_home, host_endpoint, Relay::Custom(url.clone()), None).unwrap();
+        let host = Session::build(
+            host_home,
+            host_endpoint,
+            Relay::Custom(url.clone()),
+            None,
+            false,
+        )
+        .unwrap();
         let link = host.open_room("r", Card::default()).await.unwrap();
         let mut ticket = Ticket::from_link(&link).unwrap();
         assert!(ticket.host.relay_urls().any(|u| *u == url));

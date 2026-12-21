@@ -8,7 +8,9 @@ use agent_p2p::proto::{
     ALPN, Card, Frame, Link, Msg, MsgKind, Peer, Ticket, now_secs, random_token, read_frame,
     write_frame,
 };
-use agent_p2p::session::{INBOUND_LIMIT, JoinState, PeerStatus, RATE_LIMIT, Role, Session};
+use agent_p2p::session::{
+    INBOUND_LIMIT, JoinState, KEEP_IDLE, KEPT_WARN, PeerStatus, RATE_LIMIT, Role, Session,
+};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
 
@@ -25,6 +27,12 @@ async fn endpoint() -> Endpoint {
 async fn node() -> (Arc<Session>, PathBuf) {
     let home = std::env::temp_dir().join(format!("agent-p2p-room-{}", &random_token()[..12]));
     let session = Session::start_with(home.clone(), endpoint().await).unwrap();
+    (session, home)
+}
+
+async fn keeper_node() -> (Arc<Session>, PathBuf) {
+    let home = std::env::temp_dir().join(format!("agent-p2p-keep-{}", &random_token()[..12]));
+    let session = Session::keeper_with(home.clone(), endpoint().await).unwrap();
     (session, home)
 }
 
@@ -199,7 +207,9 @@ async fn room_lifecycle() {
     assert_eq!(read_frame(&mut recv).await.unwrap(), Some(Frame::Pending));
     host.approve("mallory", false).await.unwrap();
     match read_frame(&mut recv).await.unwrap() {
-        Some(Frame::Welcome { room_name, members }) => {
+        Some(Frame::Welcome {
+            room_name, members, ..
+        }) => {
             assert_eq!(room_name, "demo");
             assert_eq!(members.len(), 3);
         }
@@ -324,6 +334,7 @@ async fn joiner_drops_early_and_flooding_messages() {
         let welcome = Frame::Welcome {
             room_name: "fake".into(),
             members: vec![],
+            pass: None,
         };
         let mut frames = vec![Frame::Pending, forged("early", "https://e.x"), welcome];
         frames.extend((0..=INBOUND_LIMIT).map(|i| forged(&format!("f{i}"), "https://e.x")));
@@ -361,4 +372,83 @@ async fn joiner_drops_early_and_flooding_messages() {
     alice.stop().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
     let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_room_comes_back_without_link_or_approval() {
+    let (keeper, keeper_home) = keeper_node().await;
+    let owner = Session::start_with(keeper_home.clone(), endpoint().await).unwrap();
+    let link = keeper.open_room("kept", card("room keeper")).await.unwrap();
+    assert!(keeper.peers().rooms[0].kept);
+    let state = owner.join(&link, card("owner")).await.unwrap();
+    assert!(matches!(state, JoinState::Joined { .. }), "{state:?}");
+
+    let (plain, plain_home) = node().await;
+    let twin = Session::start_with(plain_home, endpoint().await).unwrap();
+    let link = plain.open_room("plain", card("plain")).await.unwrap();
+    assert_eq!(
+        twin.join(&link, card("twin")).await.unwrap(),
+        JoinState::Pending
+    );
+
+    let (alice, alice_home) = node().await;
+    let link = keeper.invite("kept").await.unwrap();
+    assert_eq!(
+        alice.join(&link, card("alice")).await.unwrap(),
+        JoinState::Pending
+    );
+    until("alice pending", || {
+        status_of(&keeper, "alice") == Some(PeerStatus::Pending)
+    })
+    .await;
+    keeper.approve("alice", false).await.unwrap();
+    until("alice saved the room", || alice.saved_rooms().len() == 1).await;
+    let first_pass = alice.saved_rooms()[0].ticket.clone();
+    alice.stop().await;
+    until("alice gone from the keeper", || {
+        status_of(&keeper, "alice").is_none()
+    })
+    .await;
+
+    let alice = Session::start_with(alice_home.clone(), endpoint().await).unwrap();
+    let state = alice.rejoin("kept", card("alice")).await.unwrap();
+    assert!(matches!(state, JoinState::Joined { .. }), "{state:?}");
+    let second_pass = alice.saved_rooms()[0].ticket.clone();
+    assert_ne!(first_pass.secret, second_pass.secret);
+
+    keeper.kick("alice").await.unwrap();
+    until("alice removed", || alice.peers().rooms.is_empty()).await;
+    assert!(alice.saved_rooms().is_empty());
+    let again = Session::start_with(alice_home, endpoint().await).unwrap();
+    for pass in [first_pass, second_pass] {
+        let state = again.join(&pass.to_link().unwrap(), card("alice")).await;
+        assert!(matches!(state, Ok(JoinState::Rejected { .. })), "{state:?}");
+    }
+    for s in [keeper, owner, plain, twin, alice, again] {
+        s.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_rooms_are_reused_warned_and_expire() {
+    let (keeper, _) = keeper_node().await;
+    let first = keeper.open_room("a", card("k")).await.unwrap();
+    let again = keeper.open_room("a", card("k")).await.unwrap();
+    let room = |link: &str| Ticket::from_link(link).unwrap().room;
+    assert_eq!(room(&first), room(&again));
+    for n in 1..KEPT_WARN {
+        keeper.open_room(&format!("r{n}"), card("k")).await.unwrap();
+    }
+    let err = keeper.open_room("one-more", card("k")).await.unwrap_err();
+    assert!(err.to_string().contains("past_warning"), "{err}");
+    keeper
+        .open_room_past("one-more", card("k"), true)
+        .await
+        .unwrap();
+
+    let now = now_secs();
+    assert!(!keeper.sweep_idle(now));
+    assert!(keeper.sweep_idle(now + KEEP_IDLE.as_secs()));
+    assert!(keeper.peers().rooms.is_empty());
+    keeper.stop().await;
 }

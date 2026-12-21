@@ -146,8 +146,12 @@ fn save_known(home: &Path, known: &[KnownPeer]) -> Result<()> {
             None => format!("{}\n", k.identity),
         })
         .collect();
-    let tmp = home.join(format!(
-        "known.{}.{}.tmp",
+    write_private(&known_path(home), text.as_bytes())
+}
+
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
         std::process::id(),
         &crate::proto::random_token()[..8]
     ));
@@ -157,8 +161,8 @@ fn save_known(home: &Path, known: &[KnownPeer]) -> Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    fs::rename(&tmp, known_path(home))?;
+    file.write_all(bytes)?;
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
