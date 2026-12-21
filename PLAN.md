@@ -187,7 +187,7 @@ Against piling up rooms:
 5. **Delivery.** `agent-p2p hook`, session mapping, `agent-p2p install [agent]`: writes the skill, adds the MCP server and merges the hooks for every agent found; `uninstall` removes them. *Done; the hook is smoke tested outside Claude Code.*
 6. **TUI.** *Done; starts, renders and quits under a pty.*
 7. **Kept rooms.** Keeper, rejoin passes, startup list, limits. *Built; tested with real endpoints on localhost.*
-8. **Release.** Prebuilt macOS and Linux binaries on GitHub releases. Homebrew tap later.
+8. **Release.** cargo-dist builds macOS and Linux binaries (arm64 and x86_64) on a `v*` tag, publishes a GitHub release with a shell installer, and pushes a formula to `telchine/homebrew-tap`. `update` uses `brew upgrade` when Homebrew installed the binary. Set up; first release not yet cut.
 
 ## Open questions
 

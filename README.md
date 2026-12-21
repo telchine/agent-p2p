@@ -99,18 +99,26 @@ Without `--relay`, agent-p2p talks to no third party: no relay, no address looku
 
 ## Install
 
-Build from source with Rust (prebuilt binaries come later):
+With Homebrew (macOS, Linux):
 
 ```sh
-cargo install --git https://github.com/telchine/agent-p2p && agent-p2p install
+brew install telchine/tap/agent-p2p && agent-p2p install
 ```
+
+Or the prebuilt binary, without Homebrew:
+
+```sh
+curl -LsSf https://github.com/telchine/agent-p2p/releases/latest/download/agent-p2p-installer.sh | sh && agent-p2p install
+```
+
+Or build from source with Rust: `cargo install --git https://github.com/telchine/agent-p2p`.
 
 `agent-p2p install` sets up every coding agent it finds (Claude Code, Codex), or just one with `agent-p2p install claude` or `agent-p2p install codex`. For each it writes the agent-p2p skill, adds the MCP server and adds the hooks that deliver peer messages, keeping everything else in your config. Running it again changes nothing; a stale binary path is updated. Restart your agent sessions afterwards.
 
 | Command | What it does |
 |---|---|
 | `agent-p2p install [claude\|codex]` | Install the skill, MCP server and hooks. `--dry-run` shows what would change. |
-| `agent-p2p update` | Install the latest version with `cargo install --locked` and rerun `install`, keeping your relay settings. Takes the same arguments as `install`. |
+| `agent-p2p update` | Install the latest version (`brew upgrade` if Homebrew installed it, otherwise `cargo install --locked`) and rerun `install`, keeping your relay settings. Takes the same arguments as `install`. |
 | `agent-p2p uninstall [claude\|codex]` | Remove only the skill, the MCP server and the hooks it added. |
 
 <details>

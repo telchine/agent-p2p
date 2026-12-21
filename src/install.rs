@@ -134,21 +134,29 @@ pub fn run(opts: Opts) -> Result<()> {
 }
 
 pub fn update(opts: Opts) -> Result<()> {
-    let cargo = ["install", "--locked", "--git", REPO, NAME];
+    let brew = std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .is_ok_and(|exe| exe.components().any(|c| c.as_os_str() == "Cellar"));
+    let (tool, args, bin) = if brew {
+        ("brew", vec!["upgrade", NAME], PathBuf::from(NAME))
+    } else {
+        let cargo = vec!["install", "--locked", "--git", REPO, NAME];
+        ("cargo", cargo, installed_bin()?)
+    };
     if opts.dry_run {
-        println!("Would run: cargo {}", cargo.join(" "));
+        println!("Would run: {tool} {}", args.join(" "));
         return run(opts);
     }
-    let status = match Command::new("cargo").args(cargo).status() {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            bail!("cargo not found. Install Rust from https://rustup.rs and run this again.")
-        }
-        status => status.context("running cargo")?,
+    let status = match Command::new(tool).args(&args).status() {
+        Err(e) if e.kind() == ErrorKind::NotFound => bail!(
+            "{tool} not found. Install the latest release with: curl -LsSf {REPO}/releases/latest/download/agent-p2p-installer.sh | sh"
+        ),
+        status => status.with_context(|| format!("running {tool}"))?,
     };
     if !status.success() {
-        bail!("cargo install failed, agent-p2p was not updated");
+        bail!("{tool} failed, agent-p2p was not updated");
     }
-    let mut install = Command::new(installed_bin()?);
+    let mut install = Command::new(bin);
     install.arg("install");
     if let Some(agent) = opts.agent {
         install.arg(agent.name());

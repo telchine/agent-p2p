@@ -1,11 +1,14 @@
 [package]
 name = "agent-p2p"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 description = "Peer-to-peer rooms for coding agents"
 repository = "https://github.com/telchine/agent-p2p"
 license = "MIT"
 publish = false
+
+[package.metadata.dist]
+dist = true
 
 [dependencies]
 anyhow = "1.0.105"
@@ -23,3 +26,8 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 
 [dev-dependencies]
 iroh = { version = "1.6.0", features = ["test-utils"] }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
