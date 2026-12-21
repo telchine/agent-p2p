@@ -2,6 +2,20 @@
 
 Newest first. One entry per working session: what changed, what was decided and why, what is next.
 
+## 2026-12-21: Release setup
+
+Done:
+- cargo-dist 0.34 (`dist-workspace.toml`, `.github/workflows/release.yml`): on a `v*` tag it builds aarch64 and x86_64 for macOS and Linux, makes a GitHub release with `agent-p2p-installer.sh`, and pushes `agent-p2p.rb` to `telchine/homebrew-tap`. Version is now 0.1.0.
+- `agent-p2p update` runs `brew upgrade` when the binary lives in a Homebrew Cellar, otherwise `cargo install` as before. Without the tool it points to the shell installer.
+- README install now leads with brew and the shell installer.
+
+Decided:
+- **cargo-dist, not hand-written workflows.** It generates and keeps the build matrix, installer and formula in step. A dev tool, not a runtime dependency. No Windows: PLAN says macOS and Linux.
+- **Own tap, not homebrew-core.** Core wants a known project first.
+
+Next:
+- Create `telchine/homebrew-tap`, add the `HOMEBREW_TAP_TOKEN` secret (a token that can push to it), then tag `v0.1.0`.
+
 ## 2026-12-21: Kept rooms
 
 Done:
