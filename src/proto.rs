@@ -138,6 +138,8 @@ pub enum Frame {
     Welcome {
         room_name: String,
         members: Vec<Peer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pass: Option<String>,
     },
     Rejected {
         reason: String,

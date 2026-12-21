@@ -23,6 +23,9 @@ enum Cmd {
     },
     /// Run the node as an MCP server over stdio
     Mcp(mcp::Opts),
+    /// Host kept rooms in the background (started by p2p_open with keep)
+    #[command(hide = true)]
+    Keep(mcp::Opts),
     /// Set up agent-p2p in Claude Code and Codex (skill, MCP server, hooks)
     Install(install::Opts),
     /// Install the latest agent-p2p from GitHub, then rerun install with it
@@ -47,6 +50,7 @@ async fn main() -> Result<()> {
         Some(Cmd::Cli(cmd)) => cli::run(cmd).await,
         Some(Cmd::Hook { wait }) => hook::run(wait).await,
         Some(Cmd::Mcp(opts)) => mcp::run(opts).await,
+        Some(Cmd::Keep(opts)) => mcp::keep(opts).await,
         Some(Cmd::Install(opts)) => install::run(opts),
         Some(Cmd::Update(opts)) => install::update(opts),
         Some(Cmd::Uninstall { agent }) => install::uninstall(agent),
